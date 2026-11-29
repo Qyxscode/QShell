@@ -446,6 +446,22 @@ pub async fn start_ssh_session(
 
     let sessions_map = state.sessions.clone();
     let pending_cancel = state.pending_cancel.clone();
+
+    // 清掉「上一次」留下的取消墓碑。
+    //
+    // 回车重连会先调 close_ssh_session 清场。如果那时读线程已经把会话移出表
+    // （掉线后正常如此），close 找不到会话就会登记墓碑；紧接着本函数开始建连，
+    // 建连结束时注册环节看到墓碑 → 误判为「建连期间被关闭」→ 新建的连接直接被丢弃。
+    // 前端只看到 invoke 成功返回，实际没有任何会话，终端就停在
+    // 「正在尝试重新连接终端...」不动。
+    //
+    // 只清本次建连开始之前的墓碑；建连期间用户真的关闭标签，register 阶段照样能拦到。
+    {
+        let mut cancelled = pending_cancel.lock();
+        if let Some(pos) = cancelled.iter().position(|id| id == &session_id) {
+            cancelled.remove(pos);
+        }
+    }
     
     // 建连、握手与认证在阻塞线程中执行
     tokio::task::spawn_blocking(move || {

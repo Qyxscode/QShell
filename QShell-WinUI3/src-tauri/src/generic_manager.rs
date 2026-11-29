@@ -48,6 +48,19 @@ impl GenericStreamManager {
         Some(arc_sess)
     }
 
+    /// 建连开始时清掉上一次留下的墓碑。
+    ///
+    /// 回车重连会先调 close_generic_session 清场；掉线后会话已被移除，
+    /// close 找不到就会登记墓碑，紧接着的建连结束时 register_session 看到墓碑
+    /// 会误判为「建连期间被关闭」而丢弃新连接——表现为一直停在重连提示不动。
+    /// 只清本次建连开始之前的墓碑，建连期间用户真的关闭标签仍能拦到。
+    pub fn begin_connect(&self, sid: &str) {
+        let mut cancelled = self.pending_cancel.lock();
+        if let Some(pos) = cancelled.iter().position(|id| id == sid) {
+            cancelled.remove(pos);
+        }
+    }
+
     /// 会话尚未注册时登记墓碑，等建连线程完成后丢弃。
     pub fn cancel_pending(&self, sid: String) {
         let mut cancelled = self.pending_cancel.lock();

@@ -22,6 +22,8 @@ pub async fn start_telnet_session(
     term_type: Option<String>,
 ) -> Result<String, String> {
     let sid = session_id.clone();
+    // 重连前先清掉上一次留下的取消墓碑，避免新连接被误判为「建连期间被关闭」
+    state.begin_connect(&sid);
     let addr_str = if host.contains(':') && !host.starts_with('[') {
         format!("[{}]:{}", host, port)
     } else {

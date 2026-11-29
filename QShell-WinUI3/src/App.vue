@@ -3226,9 +3226,11 @@ function evaluateHostAlerts() {
           alerts.push({
             hostName: h.name,
             type: "expire",
-            msg: diffDays <= 0
-              ? `已过期 ${Math.abs(diffDays)} 天（${h.details.expire_date} 已到期）`
-              : `将在 ${diffDays} 天后 (${h.details.expire_date}) 到期`,
+            msg: diffDays > 0
+              ? `将在 ${diffDays} 天后 (${h.details.expire_date}) 到期`
+              : diffDays === 0
+                ? `今日到期（${h.details.expire_date}）`
+                : `已过期 ${Math.abs(diffDays)} 天（${h.details.expire_date} 已到期）`,
             hostItem: h,
           });
         }
@@ -10543,6 +10545,10 @@ onMounted(async () => {
   expireTickTimer = window.setInterval(() => {
     nowTick.value = Date.now();
     void autoRenewExpiredHosts();
+    // 告警文案里带的是「还剩 N 天」这种即时结论，只算一次会一直停在当时的数字。
+    // 每分钟重算一次：跨天自动递减、进入 3 天内自动新增、过期后转为「已过期 N 天」。
+    // 用户手动忽略过的记录存的是日期指纹，重算不会让它重新冒出来。
+    evaluateHostAlerts();
   }, 60000);
   await refreshConfigEncryptionState();
   let launchedByAutostart = false;

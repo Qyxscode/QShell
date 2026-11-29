@@ -107,6 +107,8 @@ pub async fn start_raw_tcp_session(
     port: u16,
 ) -> Result<String, String> {
     let sid = session_id.clone();
+    // 重连前先清掉上一次留下的取消墓碑，避免新连接被误判为「建连期间被关闭」
+    state.begin_connect(&sid);
     let instance_id = state.next_instance_id();
     let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -138,6 +140,8 @@ pub async fn start_rlogin_session(
     term_type: Option<String>,
 ) -> Result<String, String> {
     let sid = session_id.clone();
+    // 重连前先清掉上一次留下的取消墓碑，避免新连接被误判为「建连期间被关闭」
+    state.begin_connect(&sid);
     let instance_id = state.next_instance_id();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let target_port = port.unwrap_or(513);

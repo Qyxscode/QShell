@@ -57,6 +57,8 @@ pub async fn start_serial_session(
     options: Option<SerialOptions>,
 ) -> Result<String, String> {
     let sid = session_id.clone();
+    // 重连前先清掉上一次留下的取消墓碑，避免新连接被误判为「建连期间被关闭」
+    state.begin_connect(&sid);
     let opts = options.unwrap_or_default();
     let (db, par, sb, fc) = parse_serial_params(&opts);
     let dtr = opts.dtr.unwrap_or(true);

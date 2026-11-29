@@ -20,6 +20,8 @@ pub async fn start_local_shell_session(
     cwd: Option<String>,
 ) -> Result<String, String> {
     let sid = session_id.clone();
+    // 重连前先清掉上一次留下的取消墓碑，避免新连接被误判为「建连期间被关闭」
+    state.begin_connect(&sid);
     let term_cols = cols.unwrap_or(80).max(20);
     let term_rows = rows.unwrap_or(24).max(5);
     let instance_id = state.next_instance_id();
