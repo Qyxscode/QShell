@@ -1826,6 +1826,11 @@ interface TrafficAuditResult {
 }
 
 interface HostItem {
+  /**
+   * 稳定唯一标识。同一地址可能存在多条配置（例如直连与经跳板机各一条），
+   * 用 host:port 作为身份会让删除、编辑、列表渲染互相干扰，因此每条记录单独分配。
+   */
+  uid?: string;
   name: string;
   protocol?: "ssh" | "telnet" | "rlogin" | "raw" | "ftp" | "serial" | "local";
   host: string;
@@ -2266,10 +2271,10 @@ function openPanePicker(pkey: string) {
 function panePickerHosts(): HostItem[] {
   const list: HostItem[] = [];
   const seen = new Set<string>();
-  // 只读取左侧设备列表，按 host:port:user 去重
+  // 只读取左侧设备列表，按主机唯一标识去重（同地址不同配置是两条记录）
   for (const g of configData.value.devices || []) {
     for (const h of (g.hosts || [])) {
-      const key = `${h.host}:${h.port}:${h.user || ""}`;
+      const key = hostKey(h);
       if (seen.has(key)) continue;
       seen.add(key);
       list.push(h);
@@ -2289,9 +2294,7 @@ const panePickerOpened = computed(() => {
 
 const panePickerHostsList = computed(() => {
   const q = panePicker.value.query.trim().toLowerCase();
-  return panePickerHosts().filter(h =>
-    !q || (h.name || "").toLowerCase().includes(q) || (h.host || "").toLowerCase().includes(q)
-  );
+  return panePickerHosts().filter(h => hostMatchesKeyword(h, q));
 });
 
 function assignPaneFromPicker(sid: string) {
@@ -2319,13 +2322,67 @@ const sessions = ref<SessionTab[]>([]);
 const activeSessionId = ref<string>("");
 const activeSession = computed(() => sessions.value.find(s => s.id === activeSessionId.value));
 
-// --- 会话连接地址（多地址主机） ---
+// --- 主机唯一标识 ---
+let hostUidSeed = 0;
+
+/** 生成主机唯一标识：时间戳 + 自增序号 + 随机后缀，单进程内不重复。 */
+function makeHostUid(): string {
+  hostUidSeed = (hostUidSeed + 1) % 1679615;
+  return `h${Date.now().toString(36)}${hostUidSeed.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/** 主机身份键：优先 uid，旧数据缺 uid 时退化为协议与地址指纹。 */
+function hostKey(h: HostItem | null | undefined): string {
+  if (!h) return "";
+  if (h.uid) return h.uid;
+  return `${h.protocol || "ssh"}|${h.host || ""}|${Number(h.port || 0)}`;
+}
+
+/**
+ * 判断两个主机对象是否指向同一条记录。
+ * 有 uid 时以 uid 为准，避免把「同地址不同配置」的两条记录当成同一台；
+ * 仅在双方都没有 uid 时才回退到「名称 + 地址」指纹。
+ */
+function isSameHost(a: HostItem | null | undefined, b: HostItem | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.uid && b.uid) return a.uid === b.uid;
+  return (
+    (a.name || "") === (b.name || "") &&
+    (a.host || "") === (b.host || "") &&
+    Number(a.port || 0) === Number(b.port || 0)
+  );
+}
+
+/** 给旧配置里缺失 uid 的主机补全标识，返回补全条数。 */
+function ensureHostUids(cfg: AppConfig): number {
+  const seen = new Set<string>();
+  const visited = new WeakSet<object>();
+  let added = 0;
+  const visit = (h: HostItem | undefined | null) => {
+    if (!h || visited.has(h)) return;
+    visited.add(h);
+    // 缺失、或与前面记录撞了同一个 uid（复制出来的配置），重新分配
+    if (!h.uid || seen.has(h.uid)) {
+      h.uid = makeHostUid();
+      added++;
+    }
+    seen.add(h.uid);
+  };
+  (cfg.devices || []).forEach(g => (g.hosts || []).forEach(visit));
+  (cfg.managed_hosts || []).forEach(visit);
+  return added;
+}
+
+// --- 主机候选连接地址（多地址） ---
 const addressMenuOpen = ref(false);
 
-/** 某台会话可选的连接地址：主地址 + 备用地址，去重。 */
-function sessionAddresses(tab: SessionTab | undefined | null): string[] {
-  if (!tab) return [];
-  const h = tab.host;
+/**
+ * 某台主机的候选连接地址：主地址在首位，备用地址按录入顺序跟随。
+ * 去空白、忽略大小写去重，与后端 `start_ssh_session` 的尝试顺序保持一致。
+ */
+function hostAddresses(h: HostItem | null | undefined): string[] {
+  if (!h) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of [h.host, ...(h.alt_hosts || [])]) {
@@ -2335,6 +2392,33 @@ function sessionAddresses(tab: SessionTab | undefined | null): string[] {
     out.push(value);
   }
   return out;
+}
+
+/** 备用地址条数（不含主地址）。 */
+function altHostCount(h: HostItem | null | undefined): number {
+  return Math.max(0, hostAddresses(h).length - 1);
+}
+
+/** 主机的全部地址，用于悬停提示。 */
+function hostAddressTitle(h: HostItem | null | undefined): string {
+  const list = hostAddresses(h);
+  if (list.length <= 1) return "";
+  return `主地址 ${list[0]}\n备用 ${list.slice(1).join("\n备用 ")}`;
+}
+
+/** 搜索匹配：名称、主地址、备用地址任一命中即可。 */
+function hostMatchesKeyword(h: HostItem | null | undefined, keyword: string): boolean {
+  if (!h) return false;
+  const kw = (keyword || "").trim().toLowerCase();
+  if (!kw) return true;
+  if ((h.name || "").toLowerCase().includes(kw)) return true;
+  return hostAddresses(h).some(addr => addr.toLowerCase().includes(kw));
+}
+
+/** 某台会话可选的连接地址：主地址 + 备用地址，去重。 */
+function sessionAddresses(tab: SessionTab | undefined | null): string[] {
+  if (!tab) return [];
+  return hostAddresses(tab.host);
 }
 
 const activeSessionAddresses = computed(() => sessionAddresses(activeSession.value));
@@ -3156,14 +3240,14 @@ function handleAlertClick(al: HostAlertInfo) {
   showAlertPopover.value = false;
   if (al.hostItem) {
     currentView.value = "mgmt";
-    // 聚焦并高亮指定主机卡片
-    const key = `${al.hostItem.host}:${al.hostItem.port}`;
+    // 聚焦并高亮指定主机卡片（用唯一标识，同地址的两条记录不会一起高亮）
+    const key = hostKey(al.hostItem);
     highlightedHostKey.value = key;
     if (highlightTimer) clearTimeout(highlightTimer);
 
     // 延时滚动到可视区域
     setTimeout(() => {
-      const el = document.getElementById(`host-card-${al.hostItem?.host}-${al.hostItem?.port}`);
+      const el = document.getElementById(`host-card-${hostKey(al.hostItem)}`);
       if (el) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
       }
@@ -3369,7 +3453,7 @@ const contextMenu = ref({
 });
 
 function sessionCountForHost(h: HostItem): number {
-  return sessions.value.filter(s => s.host?.host === h.host && s.host?.port === h.port).length;
+  return sessions.value.filter(s => isSameHost(s.host, h)).length;
 }
 function openContextMenu(
   e: MouseEvent,
@@ -5157,8 +5241,16 @@ async function saveHostForm() {
     }
 
     // 跨列表同步（确保设备列表与主机管理列表一致）
+    // 只同步同一条记录：按 uid 判断，避免把同地址但配置不同（例如走跳板机）的另一条记录改掉。
+    // 旧配置里两个列表可能各自存了一份独立对象，此时用「名称 + 地址」作为回退指纹。
+    const sameRecord = (x: HostItem) =>
+      x !== orig &&
+      (isSameHost(x, orig) ||
+        ((x.name || "") === (orig.name || "") &&
+          (x.host || "") === (orig.host || "") &&
+          Number(x.port || 0) === Number(orig.port || 0)));
     const syncHostInList = (list: HostItem[]) => {
-      const found = list.find(x => x !== orig && (x.host === orig.host || x.name === orig.name));
+      const found = list.find(sameRecord);
       if (found) {
         if (hostModal.value.mode === 'asset') {
           found.details = orig.details;
@@ -5230,6 +5322,7 @@ async function saveHostForm() {
     configData.value.devices.forEach(g => syncHostInList(g.hosts));
   } else {
     const targetHost: HostItem = {
+      uid: makeHostUid(),
       name: f.name,
       protocol: f.protocol,
       host: f.host,
@@ -5302,7 +5395,15 @@ async function saveHostForm() {
       if (!configData.value.managed_hosts) {
         configData.value.managed_hosts = [];
       }
-      if (!configData.value.managed_hosts.some(x => x.host === targetHost.host && x.port === targetHost.port)) {
+      // 判重只挡「名称 + 地址」完全相同的重复提交：
+      // 同一地址可能确实存在两条记录（直连 / 走跳板机），名称不同就应各自保留。
+      const duplicated = configData.value.managed_hosts.some(
+        x =>
+          (x.name || "") === (targetHost.name || "") &&
+          (x.host || "") === (targetHost.host || "") &&
+          Number(x.port || 0) === Number(targetHost.port || 0)
+      );
+      if (!duplicated) {
         configData.value.managed_hosts.push(targetHost);
       }
     }
@@ -5326,20 +5427,34 @@ async function saveHostForm() {
   hostModal.value.show = false;
 }
 
+/**
+ * 关闭与该主机绑定的全部会话。
+ * 删除主机记录后，终端里若还留着一个可操作的旧连接，会出现「主机已不存在但仍在操作」的
+ * 状态；这里连同锁定中的会话一起强制关闭（主机记录已删除，保留会话没有意义）。
+ */
+function closeSessionsOfHost(h: HostItem) {
+  const targets = sessions.value.filter(s => isSameHost(s.host, h));
+  targets.forEach(tab => closeSession(tab, true));
+}
+
 // 从设备列表中删除主机 (左侧设备树右键)
 async function deleteHost(h: HostItem) {
   closeContextMenu();
+  closeSessionsOfHost(h);
+  // 按唯一标识删除：同地址的另一条记录（例如走跳板机的那条）必须保留
   configData.value.devices.forEach(g => {
-    g.hosts = g.hosts.filter(item => item !== h && !(item.host === h.host && item.port === h.port));
+    g.hosts = g.hosts.filter(item => item !== h && !isSameHost(item, h));
   });
+  evaluateHostAlerts();
   await invoke("save_hosts_config", { config: configData.value });
   purgeCommandHistoryForHost(h.host, h.port);
 }
 
 // 从主机管理列表中删除主机 (仅移除卡片，不影响设备列表)
 async function deleteManagedHost(h: HostItem) {
+  closeSessionsOfHost(h);
   configData.value.managed_hosts = configData.value.managed_hosts.filter(
-    item => item !== h && !(item.host === h.host && item.port === h.port)
+    item => item !== h && !isSameHost(item, h)
   );
   evaluateHostAlerts();
   await invoke("save_hosts_config", { config: configData.value });
@@ -5664,7 +5779,7 @@ function applyTrafficAuditResult(h: HostItem, res: TrafficAuditResult) {
 // 定时审计更新了 host.details 时，同步刷新已经打开的流量弹窗
 function refreshOpenTrafficStatsModal(h: HostItem) {
   const m = trafficStatsModal.value;
-  if (!m.show || m.host !== h) return;
+  if (!m.show || !isSameHost(m.host, h)) return;
   const d = h.details || {};
   const err = String(d.traffic_source_error || "").trim();
   let message = "";
@@ -5691,9 +5806,30 @@ function runHostTrafficAudit(h: HostItem): Promise<TrafficAuditResult> {
   const d = ensureHostDetails(h);
   const source = d.traffic_source || "auto";
   const customCommand = d.traffic_custom_command || "";
-  const tracked = invoke<TrafficAuditResult>("audit_host_traffic", {
-    params: buildTrafficAuditParams(h, source, customCommand),
-  }).finally(() => {
+  // 多地址主机：主地址连不上时按顺序改走备用地址，
+  // 否则 IPv4 失效、IPv6 仍可用时整台主机的流量统计会一直失败。
+  const addressList = hostAddresses(h);
+  const candidates = addressList.length ? addressList : [h.host];
+  const attempt = async (index: number): Promise<TrafficAuditResult> => {
+    const params = {
+      ...buildTrafficAuditParams(h, source, customCommand),
+      host: candidates[index],
+    };
+    try {
+      const result = await invoke<TrafficAuditResult>("audit_host_traffic", { params });
+      // 只在"连不上"时才换下一条地址；vnstat 缺失、自定义命令为空这类失败换地址也没用，
+      // 无谓地重连只会给主机增加登录次数。
+      const unreachable = /连接目标主机失败|解析主机地址失败|无法连接到目标主机/.test(
+        result.traffic_source_error || ""
+      );
+      if (unreachable && index + 1 < candidates.length) return attempt(index + 1);
+      return result;
+    } catch (error) {
+      if (index + 1 < candidates.length) return attempt(index + 1);
+      throw error;
+    }
+  };
+  const tracked = attempt(0).finally(() => {
     trafficAuditInFlight.delete(key);
   });
   trafficAuditInFlight.set(key, tracked);
@@ -5716,12 +5852,8 @@ function persistTrafficConfig(): Promise<void> {
 
 function trafficAuditIntervalFor(h: HostItem): number {
   const active = activeSession.value?.host;
-  if (
-    active &&
-    active.host === h.host &&
-    active.port === h.port &&
-    (active.user || "") === (h.user || "")
-  ) {
+  // 同地址的不同记录（直连 / 走跳板机）是两台独立主机，不能用地址判断
+  if (active && isSameHost(active, h)) {
     return TRAFFIC_AUDIT_ACTIVE_INTERVAL_MS;
   }
   return TRAFFIC_AUDIT_INTERVAL_MS;
@@ -7132,6 +7264,11 @@ async function loadConfig() {
       ];
     }
     evaluateHostAlerts();
+    // 旧版本配置没有主机唯一标识：补全后立即落盘，保证下次启动仍是同一身份，
+    // 否则同地址的两条记录（直连 / 走跳板机）在删除与会话绑定时会互相串。
+    if (ensureHostUids(configData.value) > 0) {
+      invoke("save_hosts_config", { config: configData.value }).catch(() => {});
+    }
   } catch (e) {
     console.error("加载配置失败:", e);
   }
@@ -7864,7 +8001,7 @@ async function doStartSsh(tab: SessionTab) {
     if (result.remember) {
       h.pwd = result.password;
       const managed = configData.value.managed_hosts?.find(
-        item => item.host === h.host && item.port === h.port
+        item => item !== h && isSameHost(item, h)
       );
       if (managed) managed.pwd = result.password;
       try {
@@ -7881,21 +8018,35 @@ async function doStartSsh(tab: SessionTab) {
     // 实际建立的连接地址（多地址时由后端返回命中的那一条，其余协议等于主地址）
     let establishedAddress = h.host;
     if (h.protocol === "ftp") {
-      await invoke("ftp_connect", {
-        sessionId: sid,
-        host: h.host,
-        port: h.port || 21,
-        username: h.user || "anonymous",
-        password: h.pwd || "",
-      });
+      // 与 SSH 一致：主地址不通时按录入顺序尝试备用地址
+      const ftpCandidates = tab.pinnedAddress ? [tab.pinnedAddress] : hostAddresses(h);
+      let ftpError: any = null;
+      for (const address of ftpCandidates) {
+        try {
+          await invoke("ftp_connect", {
+            sessionId: sid,
+            host: address,
+            port: h.port || 21,
+            username: h.user || "anonymous",
+            password: h.pwd || "",
+          });
+          establishedAddress = address;
+          ftpError = null;
+          break;
+        } catch (error) {
+          ftpError = error;
+        }
+      }
+      if (ftpError) throw ftpError;
       tab.alive = true;
       tab.is_connecting = false;
       tab.fileProtocol = "ftp";
+      tab.usedAddress = establishedAddress;
       if (!isSessionTabActive(tab)) {
         discardOrphanSession(tab);
         return;
       }
-      term.writeln(`\x1b[32m[FTP] 已连接 ${h.host}:${h.port || 21}\x1b[0m`);
+      term.writeln(`\x1b[32m[FTP] 已连接 ${establishedAddress}:${h.port || 21}\x1b[0m`);
       term.writeln("FTP 会话请在右侧文件面板浏览与下载。");
       return;
     } else if (h.protocol === "local") {
@@ -8338,8 +8489,8 @@ function discardOrphanSession(tab: SessionTab) {
   sessionMonitorStats.delete(tab.id);
 }
 
-function closeSession(tab: SessionTab) {
-  if (tab.is_locked) return; // 锁定状态禁止关闭
+function closeSession(tab: SessionTab, force = false) {
+  if (tab.is_locked && !force) return; // 锁定状态禁止关闭（删除主机时由调用方强制关闭）
   clearPaneOfSession(tab.id);
   removeBroadcastTarget(tab.id);
   tab.closingByUser = true;
@@ -10185,21 +10336,42 @@ async function deleteMemo(groupIdx: number, itemIdx: number) {
 }
 
 // --- 延迟测速 ---
+/**
+ * 多地址主机逐个尝试：主地址不通时继续测备用地址，命中后标注「备用」，
+ * 避免主地址不可达但备用地址可用时整台主机显示为失败。
+ */
 async function testLatency(h: HostItem, mode: 'tcp' | 'icmp' = 'tcp') {
-  h.latency_text = `${mode.toUpperCase()} 测速中...`;
-  try {
-    const portNum = Number(h.port) || 22;
-    const res = await invoke<string>("probe_latency", {
-      host: h.host.trim(),
-      port: portNum,
-      mode: mode,
-    });
-    h.latency_text = res;
-    // 异步同步到配置文件中以便持久化上次测速状态
-    invoke("save_hosts_config", { config: configData.value }).catch(() => {});
-  } catch (e: any) {
-    h.latency_text = `${mode.toUpperCase()} 失败`;
+  const label = mode.toUpperCase();
+  const portNum = Number(h.port) || 22;
+  const candidates = hostAddresses(h);
+  if (candidates.length === 0) {
+    h.latency_text = `${label} 失败`;
+    return;
   }
+
+  for (let i = 0; i < candidates.length; i++) {
+    const address = candidates[i];
+    h.latency_text =
+      i === 0 ? `${label} 测速中...` : `${label} 测速中（备用 ${i}/${candidates.length - 1}）`;
+    try {
+      const res = await invoke<string>("probe_latency", {
+        host: address,
+        port: portNum,
+        mode: mode,
+      });
+      // 后端把不可达也当正常返回值（"TCP 22 超时" / "ICMP 超时"），只有带 ms 才算命中
+      if (/\bms\b/i.test(res)) {
+        h.latency_text = i === 0 ? res : `${res}（备用）`;
+        // 异步同步到配置文件中以便持久化上次测速状态
+        invoke("save_hosts_config", { config: configData.value }).catch(() => {});
+        return;
+      }
+    } catch (_) {
+      // 该地址不可达，继续尝试下一条
+    }
+  }
+
+  h.latency_text = `${label} 失败`;
 }
 
 // --- 终端剪贴板辅助 ---
@@ -10327,14 +10499,54 @@ const BACKUP_UI_KEYS = [
   "qshell_command_history_v1",
 ] as const;
 
+/** 同样只存在于 localStorage，但恢复时不热应用（重启后生效） */
+const BACKUP_UI_EXTRA_KEYS = [
+  "qshell_theme_mode",
+  "qshell_traffic_unit_mode_map",
+  "qshell_wol_devices",
+  "qshell_window_state",
+] as const;
+
+/** 按主机/工具分别存储的键，需要按前缀整体带走 */
+const BACKUP_UI_KEY_PREFIXES = [
+  "qshell_forwards_",
+  "qshell_tool_win_pos_",
+] as const;
+
+type BackupUiExtraKey = (typeof BACKUP_UI_EXTRA_KEYS)[number];
+
+const BACKUP_UI_EXTRA_LABELS: Record<BackupUiExtraKey, string> = {
+  qshell_theme_mode: "主题明暗",
+  qshell_traffic_unit_mode_map: "流量单位偏好",
+  qshell_wol_devices: "WOL 设备",
+  qshell_window_state: "窗口位置",
+};
+
+function matchesBackupUiExtraKey(key: string): boolean {
+  return (
+    (BACKUP_UI_EXTRA_KEYS as readonly string[]).includes(key) ||
+    BACKUP_UI_KEY_PREFIXES.some(prefix => key.startsWith(prefix))
+  );
+}
+
 function collectBackupUiState(): string {
   const payload: Record<string, string> = {};
-  for (const key of BACKUP_UI_KEYS) {
+  for (const key of [...BACKUP_UI_KEYS, ...BACKUP_UI_EXTRA_KEYS]) {
     try {
       const value = localStorage.getItem(key);
       if (value !== null) payload[key] = value;
     } catch (_) {}
   }
+  // 端口转发规则、工具窗口位置按主机/工具分键存储，枚举全部键按前缀收走
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (!BACKUP_UI_KEY_PREFIXES.some(prefix => key.startsWith(prefix))) continue;
+      const value = localStorage.getItem(key);
+      if (value !== null) payload[key] = value;
+    }
+  } catch (_) {}
   return JSON.stringify(payload);
 }
 
@@ -10424,6 +10636,22 @@ function applyBackupUiState(raw?: string | null): string[] {
         restored.push("命令历史");
       }
     } catch (_) {}
+  }
+
+  // 7. 其余本地数据：只写回存储，重启后生效（主题与终端配色联动复杂，不做热切换）
+  const hotKeys = new Set<string>(BACKUP_UI_KEYS);
+  for (const [key, value] of Object.entries(parsed)) {
+    if (hotKeys.has(key) || typeof value !== "string") continue;
+    if (!matchesBackupUiExtraKey(key)) continue;
+    try {
+      localStorage.setItem(key, value);
+    } catch (_) {
+      continue;
+    }
+    const label = (BACKUP_UI_EXTRA_LABELS as Record<string, string | undefined>)[key];
+    const resumeLabel = label
+      || (key.startsWith("qshell_forwards_") ? "端口转发规则" : "工具窗口位置");
+    if (!restored.includes(resumeLabel)) restored.push(resumeLabel);
   }
 
   return restored;
@@ -10559,7 +10787,7 @@ function openImportSelectModal() {
   const allTreeHosts: HostItem[] = [];
   [...configData.value.devices].reverse().forEach(g => {
     const pending = g.hosts.filter(
-      h => !configData.value.managed_hosts.some(m => m.host === h.host && m.port === h.port)
+      h => !configData.value.managed_hosts.some(m => isSameHost(m, h))
     );
     for (let i = pending.length - 1; i >= 0; i--) {
       allTreeHosts.push(pending[i]);
@@ -11308,8 +11536,8 @@ onUnmounted(() => {
                   >
                     <div 
                       v-for="(h, hIdx) in g.hosts" 
-                      v-show="!searchKeyword || h.name.toLowerCase().includes(searchKeyword.toLowerCase()) || h.host.includes(searchKeyword)"
-                      :key="h.host + h.port"
+                      v-show="hostMatchesKeyword(h, searchKeyword)"
+                      :key="hostKey(h)"
                       class="host-capsule-item"
                       :class="{
                         'drag-target-before': dragState.type === 'host' && dragState.targetGroupIdx === gIdx && dragState.targetItemIdx === hIdx && dragState.targetPosition === 'before',
@@ -11330,6 +11558,11 @@ onUnmounted(() => {
                       <span class="capsule-pillar"></span>
                       <Icons name="host" size="16" class="capsule-icon" />
                       <span class="capsule-title">{{ h.name }}</span>
+                      <span
+                        v-if="altHostCount(h) > 0"
+                        class="capsule-alt-badge"
+                        :title="hostAddressTitle(h)"
+                      >+{{ altHostCount(h) }}</span>
                     </div>
                   </div>
                 </Transition>
@@ -12410,7 +12643,7 @@ onUnmounted(() => {
                   <div class="pane-picker-section">
                     <div class="pane-picker-title">设备列表</div>
                     <div v-if="panePickerHostsList.length === 0" class="pane-picker-empty">没有匹配的主机</div>
-                    <button v-for="h in panePickerHostsList" :key="'h-' + h.name + h.host" class="pane-picker-row" @click="connectHostIntoPane(panePicker.pkey, h)">
+                    <button v-for="h in panePickerHostsList" :key="'h-' + hostKey(h)" class="pane-picker-row" @click="connectHostIntoPane(panePicker.pkey, h)">
                       <span class="pk-main">{{ h.name }}</span>
                       <span class="pk-sub">
                         <span v-if="sessionCountForHost(h) > 0" class="pk-linked">已连接 {{ sessionCountForHost(h) }}</span>
@@ -12701,12 +12934,12 @@ onUnmounted(() => {
 
         <div class="cards-grid" :class="'cols-' + mgmtGridColumns">
           <div 
-            v-for="(h, idx) in configData.managed_hosts.filter(item => !searchKeyword || item.name.toLowerCase().includes(searchKeyword.toLowerCase()) || item.host.includes(searchKeyword))" 
-            :key="h.host + h.port" 
-            :id="`host-card-${h.host}-${h.port}`"
+            v-for="(h, idx) in configData.managed_hosts.filter(item => hostMatchesKeyword(item, searchKeyword))" 
+            :key="hostKey(h)" 
+            :id="`host-card-${hostKey(h)}`"
             :class="[
               'host-card', 
-              highlightedHostKey === `${h.host}:${h.port}` ? 'breathing-highlight' : '',
+              highlightedHostKey === hostKey(h) ? 'breathing-highlight' : '',
               draggingHostIndex === idx ? 'is-dragging' : '',
               dragOverHostIndex === idx && draggingHostIndex !== idx ? 'is-drag-over' : ''
             ]"
@@ -12738,7 +12971,14 @@ onUnmounted(() => {
                   </span>
                 </div>
               </div>
-              <div class="card-addr">{{ h.host }}:{{ h.port }}</div>
+              <div class="card-addr">
+                <span class="card-addr-primary" :title="hostAddressTitle(h)">{{ h.host }}:{{ h.port }}</span>
+                <span
+                  v-if="altHostCount(h) > 0"
+                  class="card-alt-badge"
+                  :title="hostAddressTitle(h)"
+                >+{{ altHostCount(h) }} 备用</span>
+              </div>
 
               <div class="card-meta">
                 <span>备注: {{ h.details?.memo || '无' }}</span>
@@ -14790,7 +15030,7 @@ onUnmounted(() => {
             <div class="import-list">
               <div 
                 v-for="(h, idx) in importSelectModal.candidates" 
-                :key="h.host + h.port" 
+                :key="hostKey(h)" 
                 class="import-item"
               >
                 <label class="checkbox-label">

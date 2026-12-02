@@ -80,6 +80,9 @@ pub struct HostDetails {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct HostItem {
+    /// 前端分配的主机唯一标识，用于区分同地址的多条配置（例如直连 / 走跳板机各一条）
+    #[serde(default)]
+    pub uid: Option<String>,
     pub name: String,
     #[serde(default = "default_protocol")]
     pub protocol: Option<String>,
@@ -602,6 +605,43 @@ mod tests {
         assert!(out.contains("\"file_protocol\":\"none\""), "file_protocol 未被序列化");
         assert!(out.contains("\"ftp_pwd\":\"pw\""), "ftp_pwd 未被序列化");
         assert!(out.contains("\"local_shell\":\"cmd\""), "local_shell 未被序列化");
+    }
+
+    #[test]
+    fn host_item_roundtrip_keeps_alt_hosts() {
+        // 备用连接地址若被 serde 丢弃，备份与重启后都会退回单地址
+        let json = r#"{"name":"a","host":"10.0.0.1",
+            "alt_hosts":["2.2.2.2","2001:db8::1"],"port":22,"user":"root"}"#;
+        let host: HostItem = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            host.alt_hosts.as_deref(),
+            Some(["2.2.2.2".to_string(), "2001:db8::1".to_string()].as_slice())
+        );
+
+        let out = serde_json::to_string(&host).unwrap();
+        assert!(
+            out.contains("\"alt_hosts\":[\"2.2.2.2\",\"2001:db8::1\"]"),
+            "alt_hosts 未被序列化：{}",
+            out
+        );
+    }
+
+    #[test]
+    fn host_item_roundtrip_keeps_uid() {
+        // uid 是前端区分同地址多条配置（直连 / 走跳板机）的唯一依据，
+        // 若被 serde 丢弃，重启后两条记录会退化成同一个身份。
+        let json = r#"{"uid":"h-abc123","name":"a","host":"10.0.0.1","port":22,"user":"root"}"#;
+        let host: HostItem = serde_json::from_str(json).unwrap();
+        assert_eq!(host.uid.as_deref(), Some("h-abc123"));
+
+        let out = serde_json::to_string(&host).unwrap();
+        assert!(out.contains("\"uid\":\"h-abc123\""), "uid 未被序列化：{}", out);
+
+        // 旧配置没有 uid 字段时必须能正常加载，不能因缺字段读取失败
+        let legacy: HostItem =
+            serde_json::from_str(r#"{"name":"b","host":"10.0.0.2","port":22,"user":"root"}"#)
+                .unwrap();
+        assert!(legacy.uid.is_none());
     }
 
     #[test]
