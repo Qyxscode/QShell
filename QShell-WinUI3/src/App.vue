@@ -1829,6 +1829,8 @@ interface HostItem {
   name: string;
   protocol?: "ssh" | "telnet" | "rlogin" | "raw" | "ftp" | "serial" | "local";
   host: string;
+  /** 备用连接地址（最多 4 条），连接时按「主地址 → 备用地址顺序」依次尝试 */
+  alt_hosts?: string[];
   port: number;
   user: string;
   pwd?: string;
@@ -1903,6 +1905,12 @@ interface SessionTab {
   unlistenClosed?: UnlistenFn;
   alive: boolean;
   is_connecting?: boolean;
+  /** 实际建立的连接地址：多地址主机由后端返回命中的那一条 */
+  usedAddress?: string;
+  /** 手动指定本次只尝试该地址；为空表示按主地址与备用地址顺序尝试 */
+  pinnedAddress?: string;
+  /** 多地址建连进度，用于显示「正在尝试 i/n」 */
+  connectAttempt?: { index: number; total: number; address: string };
   is_locked?: boolean;
   latency?: number;
   read_only?: boolean;
@@ -2310,6 +2318,61 @@ function connectHostIntoPane(pkey: string, h: HostItem) {
 const sessions = ref<SessionTab[]>([]);
 const activeSessionId = ref<string>("");
 const activeSession = computed(() => sessions.value.find(s => s.id === activeSessionId.value));
+
+// --- 会话连接地址（多地址主机） ---
+const addressMenuOpen = ref(false);
+
+/** 某台会话可选的连接地址：主地址 + 备用地址，去重。 */
+function sessionAddresses(tab: SessionTab | undefined | null): string[] {
+  if (!tab) return [];
+  const h = tab.host;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [h.host, ...(h.alt_hosts || [])]) {
+    const value = (raw || "").trim();
+    if (!value || seen.has(value.toLowerCase())) continue;
+    seen.add(value.toLowerCase());
+    out.push(value);
+  }
+  return out;
+}
+
+const activeSessionAddresses = computed(() => sessionAddresses(activeSession.value));
+
+/** 状态栏是否显示地址下拉：多地址主机，或本次实际走了备用地址。 */
+const showSessionAddress = computed(() => {
+  const tab = activeSession.value;
+  if (!tab) return false;
+  if (isGenericProtocol(tab.host?.protocol) || tab.host?.protocol === "ftp") return false;
+  if (tab.is_connecting) return true;
+  if (activeSessionAddresses.value.length > 1) return true;
+  return !!tab.usedAddress && tab.usedAddress !== tab.host.host;
+});
+
+/** 切换会话使用的地址：指定地址时只尝试该条，传 null 恢复「按顺序尝试」。 */
+async function switchSessionAddress(address: string | null) {
+  const tab = activeSession.value;
+  if (!tab || tab.is_connecting) return;
+  if (isGenericProtocol(tab.host?.protocol) || tab.host?.protocol === "ftp") return;
+  addressMenuOpen.value = false;
+  tab.pinnedAddress = address || undefined;
+  if (tab.alive) {
+    try {
+      await invoke("close_ssh_session", { sessionId: tab.id });
+    } catch (_) {}
+    tab.alive = false;
+  }
+  await reconnectSession(tab);
+}
+
+/** 中止多地址顺序尝试。 */
+async function cancelConnectAttempt() {
+  const sid = activeSessionId.value;
+  if (!sid) return;
+  try {
+    await invoke("control_ssh_connect", { sessionId: sid, action: "cancel" });
+  } catch (_) {}
+}
 
 function toggleTabLock(tab: SessionTab) {
   tab.is_locked = !tab.is_locked;
@@ -3041,7 +3104,9 @@ function handleAppBlankMousedown(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
   if (!target) return;
   // 点在可交互控件或弹窗上，交给它们自己处理
-  if (target.closest("input, textarea, select, button, a, [contenteditable='true'], .modal-overlay, .context-menu, .tool-window, .toolbox-panel")) return;
+  if (target.closest("input, textarea, select, button, a, [contenteditable='true'], .modal-overlay, .context-menu, .tool-window, .toolbox-panel, .status-address-menu")) return;
+  // 点空白处收起会话地址下拉
+  addressMenuOpen.value = false;
   focusActiveTerminalIfIdle();
 }
 
@@ -3427,6 +3492,7 @@ const hostModal = ref({
   ftp_user: '',
   ftp_pwd: '',
     host: "",
+    alt_hosts: [] as string[],
     port: 22,
     user: "root",
     pwd: "",
@@ -4746,6 +4812,7 @@ function openAddHostModal(modeOrEvent?: 'all' | 'connection' | Event, targetGrou
       ftp_user: "",
       ftp_pwd: "",
       host: "127.0.0.1",
+      alt_hosts: [] as string[],
       port: 22,
       user: "root",
       pwd: "",
@@ -4809,6 +4876,7 @@ function openEditHostModal(h: HostItem, mode: 'all' | 'connection' | 'asset' = '
   ftp_pwd: h.ftp_pwd || '',
       name: h.name,
       host: h.host,
+      alt_hosts: [...(h.alt_hosts || [])],
       port: h.port,
       user: h.user,
       pwd: h.pwd || "",
@@ -4895,9 +4963,40 @@ function resizeKeyInputToFit() {
   document.querySelectorAll<HTMLTextAreaElement>(".key-path-input").forEach(fitKeyInput);
 }
 
+/** 追加一条备用地址输入行，总数上限为 4 条。 */
+function addAltHost() {
+  if (hostModal.value.form.alt_hosts.length >= 4) return;
+  hostModal.value.form.alt_hosts.push("");
+}
+
+/** 移除指定位置的备用地址。 */
+function removeAltHost(index: number) {
+  if (index < 0 || index >= hostModal.value.form.alt_hosts.length) return;
+  hostModal.value.form.alt_hosts.splice(index, 1);
+}
+
+/** 规范化主机备用地址：去空、去重、剔除与主地址重复的项，最多 4 条。 */
+function normalizeAltHosts(primary: string, list?: string[]): string[] {
+  const seen = new Set<string>();
+  const main = (primary || "").trim().toLowerCase();
+  if (main) seen.add(main);
+  const out: string[] = [];
+  for (const raw of list || []) {
+    const value = (raw || "").trim();
+    if (!value) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 async function saveHostForm() {
   const f = hostModal.value.form;
   if (!f.name || !f.host) return;
+  const altHosts = normalizeAltHosts(f.host, f.alt_hosts);
 
   const finalExpireDate = f.expire_infinite ? "无限" : (f.expire_date || "无限");
   const prevUsed = hostModal.value.originalHost?.details?.traffic_used;
@@ -4945,6 +5044,7 @@ async function saveHostForm() {
       orig.name = f.name;
       orig.protocol = f.protocol;
       orig.host = f.host;
+      orig.alt_hosts = altHosts.length ? altHosts : undefined;
       orig.port = Number(f.port) || 22;
       orig.user = f.user;
       orig.pwd = f.pwd || undefined;
@@ -4973,6 +5073,7 @@ async function saveHostForm() {
       orig.name = f.name;
       orig.protocol = f.protocol;
       orig.host = f.host;
+      orig.alt_hosts = altHosts.length ? altHosts : undefined;
       orig.port = Number(f.port) || 22;
       orig.user = f.user;
       orig.pwd = f.pwd || undefined;
@@ -5065,6 +5166,7 @@ async function saveHostForm() {
           found.name = orig.name;
           found.protocol = orig.protocol;
           found.host = orig.host;
+          found.alt_hosts = orig.alt_hosts;
           found.port = orig.port;
           found.user = orig.user;
           found.pwd = orig.pwd;
@@ -5093,6 +5195,7 @@ async function saveHostForm() {
           found.name = orig.name;
           found.protocol = orig.protocol;
           found.host = orig.host;
+          found.alt_hosts = orig.alt_hosts;
           found.port = orig.port;
           found.user = orig.user;
           found.pwd = orig.pwd;
@@ -5130,6 +5233,7 @@ async function saveHostForm() {
       name: f.name,
       protocol: f.protocol,
       host: f.host,
+      alt_hosts: altHosts.length ? altHosts : undefined,
       port: Number(f.port) || 22,
       user: f.user,
       pwd: f.pwd || undefined,
@@ -7774,6 +7878,8 @@ async function doStartSsh(tab: SessionTab) {
   }
 
   try {
+    // 实际建立的连接地址（多地址时由后端返回命中的那一条，其余协议等于主地址）
+    let establishedAddress = h.host;
     if (h.protocol === "ftp") {
       await invoke("ftp_connect", {
         sessionId: sid,
@@ -7841,10 +7947,18 @@ async function doStartSsh(tab: SessionTab) {
         }
       });
     } else {
-      await invoke<string>("start_ssh_session", {
+      // 多地址：主地址在首位，备用地址按录入顺序跟随；后端逐个尝试，任一通则用。
+      // 用户从地址下拉里指定了某一条时，本次只尝试该地址。
+      const candidateHosts = tab.pinnedAddress
+        ? [tab.pinnedAddress]
+        : [h.host, ...(h.alt_hosts || [])]
+            .map(v => (v || "").trim())
+            .filter(Boolean);
+      const established = await invoke<string>("start_ssh_session", {
         params: {
           session_id: sid,
           host: h.host,
+          hosts: candidateHosts,
           port: h.port,
           username: h.user,
           password: sessionPassword,
@@ -7867,6 +7981,7 @@ async function doStartSsh(tab: SessionTab) {
           term_type: h.term_type || "auto",
         }
       });
+      if (established) establishedAddress = established;
     }
     // 建连期间用户可能已关闭该标签：后端刚建立的会话在前端已无引用，
     // 必须立刻回收，否则会留下持续占用连接与内存的幽灵会话。
@@ -7914,6 +8029,8 @@ async function doStartSsh(tab: SessionTab) {
     tab.is_connecting = false;
     tab.reconnectAttempts = 0;
     tab.intentionalExit = false;
+    tab.usedAddress = establishedAddress;
+    tab.connectAttempt = undefined;
     if (sessionEvents.value.some(e => e.sessionId === sid && e.type === "disconnected")) {
       pushSessionEvent(sid, tab.name, "reconnected");
     }
@@ -7958,6 +8075,13 @@ async function doStartSsh(tab: SessionTab) {
   } catch (err: any) {
     tab.alive = false;
     tab.is_connecting = false;
+    tab.connectAttempt = undefined;
+    const reason = String(err?.message ?? err ?? "");
+    if (reason.includes("連接已取消") || reason.includes("连接已取消")) {
+      term.writeln("\r\n\x1b[33m[已取消连接]\x1b[0m\r\n");
+      resetMonitorStats();
+      return;
+    }
     term.writeln(`\x1b[31m[连接失败]\x1b[0m ${err}\r\n`);
     term.writeln("\x1b[33m[按回车键重新尝试连接...]\x1b[0m\r\n");
     resetMonitorStats();
@@ -8005,9 +8129,11 @@ let latencyInterval: number | null = null;
 async function probeSessionLatency(sid: string) {
   const currentTab = sessions.value.find(s => s.id === sid);
   if (!currentTab?.alive || !currentTab?.host?.host) return;
+  // 多地址主机必须探测实际使用的那一条，否则备用地址建连后测得的是主地址。
+  const targetHost = (currentTab.usedAddress || currentTab.host.host).trim();
   try {
     const latRes = await invoke<string>("probe_latency", {
-      host: currentTab.host.host.trim(),
+      host: targetHost,
       port: currentTab.host.port || 22,
       mode: "icmp",
     });
@@ -10468,6 +10594,7 @@ async function confirmImportSelected() {
 
 // --- 生命周期 ---
 let unlistenTransfer: UnlistenFn | null = null;
+let unlistenConnectAttempt: UnlistenFn | null = null;
 let unlistenCloseRequested: UnlistenFn | null = null;
 let windowResizeEndTimer: number | null = null;
 let resizeThrottleTimer: number | null = null;
@@ -10614,6 +10741,19 @@ onMounted(async () => {
   window.addEventListener("keydown", handleFullscreenKey);
   loadCommandHistory();
 
+  // 多地址主机的建连进度：显示正在尝试第几个地址
+  if (isTauri) {
+    unlistenConnectAttempt = await listen<{ sessionId: string; index: number; total: number; address: string }>(
+      "ssh-connect-attempt",
+      (event) => {
+        const p = event.payload;
+        const tab = sessions.value.find(s => s.id === p.sessionId);
+        if (!tab) return;
+        tab.connectAttempt = { index: p.index, total: p.total, address: p.address };
+      },
+    );
+  }
+
   // 监听 SFTP 文件传输进度广播 (仅在 Tauri 运行环境下监听)
   if (isTauri) {
     unlistenTransfer = await listen<TransferTask>("sftp-transfer-progress", (event) => {
@@ -10740,6 +10880,7 @@ onUnmounted(() => {
   if (unlistenCloseRequested) unlistenCloseRequested();
   stopTrafficAuditScheduler();
   if (unlistenTransfer) unlistenTransfer();
+  if (unlistenConnectAttempt) unlistenConnectAttempt();
   sessions.value.forEach(s => s.termInstance?.dispose());
   try {
     localStorage.setItem("qshell_window_state", JSON.stringify({
@@ -12182,6 +12323,49 @@ onUnmounted(() => {
   <i class="status-dot" :style="{ background: activePaneColor() }"></i>
   {{ activeSession?.name || "未连接会话" }}
   </span>
+  <span v-if="showSessionAddress" class="status-address-wrap">
+    <template v-if="activeSession?.is_connecting">
+      <span class="status-attempt-text">
+        <template v-if="(activeSession?.connectAttempt?.total || 0) > 1">
+          正在尝试 {{ activeSession?.connectAttempt?.index }}/{{ activeSession?.connectAttempt?.total }}：{{ activeSession?.connectAttempt?.address }}
+        </template>
+        <template v-else>正在建立连接...</template>
+      </span>
+      <button class="status-cmd-btn status-attempt-cancel" @click="cancelConnectAttempt">取消连接</button>
+    </template>
+    <template v-else>
+      <button
+        class="status-address-btn"
+        title="切换连接地址"
+        @click.stop="addressMenuOpen = !addressMenuOpen"
+      >
+        <span class="status-address-text">{{ activeSession?.usedAddress || "自动" }}</span>
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none">
+          <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
+      <div v-if="addressMenuOpen" class="status-address-menu">
+        <div
+          class="status-address-item"
+          :class="{ active: !activeSession?.pinnedAddress }"
+          @click.stop="switchSessionAddress(null)"
+        >
+          <span class="addr-text">自动（按顺序尝试）</span>
+          <span v-if="!activeSession?.pinnedAddress" class="addr-check">✓</span>
+        </div>
+        <div
+          v-for="addr in activeSessionAddresses"
+          :key="addr"
+          class="status-address-item"
+          :class="{ active: activeSession?.usedAddress === addr }"
+          @click.stop="switchSessionAddress(addr)"
+        >
+          <span class="addr-text">{{ addr }}</span>
+          <span v-if="activeSession?.usedAddress === addr" class="addr-check">✓</span>
+        </div>
+      </div>
+    </template>
+  </span>
   <span v-if="paneLayout > 1" class="status-pane-tag">{{ paneLayout }} 屏</span>
   <span v-if="activePaneLabel()" class="status-pane-name">{{ activePaneLabel() }}</span>
   <span class="status-spacer"></span>
@@ -12707,9 +12891,14 @@ onUnmounted(() => {
                       </div>
                       <span class="session-event-time">{{ formatSessionEventTime(ev.ts) }}</span>
                     </div>
-                    <button class="btn-popover-ignore session-event-clear" @click="clearSessionEvents">清空事件</button>
                   </template>
                 </template>
+              </div>
+              <div
+                v-if="alertPopoverTab === 'events' && sessionEvents.length > 0"
+                class="alert-popover-footer"
+              >
+                <button class="btn-popover-ignore session-event-clear" @click="clearSessionEvents">清空事件</button>
               </div>
             </div>
           </Transition>
@@ -13311,12 +13500,47 @@ onUnmounted(() => {
                     {{ isScanningPorts ? '扫描中...' : '刷新' }}
                   </button>
                 </div>
-                <input 
-                  v-else 
-                  v-model="hostModal.form.host" 
-                  class="modal-input" 
-                  placeholder="192.168.1.1 或 domain.com" 
-                />
+                <div v-else class="host-address-row">
+                  <input 
+                    v-model="hostModal.form.host" 
+                    class="modal-input" 
+                    placeholder="192.168.1.1 或 domain.com" 
+                  />
+                  <button
+                    v-if="hostModal.form.protocol === 'ssh'"
+                    type="button"
+                    class="btn-alt-host-add"
+                    :disabled="hostModal.form.alt_hosts.length >= 4"
+                    title="添加备用连接地址（最多 4 条，主地址不可达时按顺序尝试）"
+                    @click="addAltHost"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none">
+                      <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
+                <div
+                  v-if="hostModal.form.protocol === 'ssh' && hostModal.form.alt_hosts.length > 0"
+                  class="alt-host-list"
+                >
+                  <div v-for="(_, idx) in hostModal.form.alt_hosts" :key="idx" class="alt-host-row">
+                    <input
+                      v-model="hostModal.form.alt_hosts[idx]"
+                      class="modal-input"
+                      :placeholder="idx === 0 ? '备用地址（IPv4 或 IPv6）' : `备用地址 ${idx + 1}`"
+                    />
+                    <button
+                      type="button"
+                      class="btn-alt-host-remove"
+                      title="移除该地址"
+                      @click="removeAltHost(idx)"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
+                        <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <div class="field-col">

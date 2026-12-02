@@ -331,7 +331,7 @@ onUnmounted(() => {
   background: var(--bg-modal);
   border: 1px solid var(--border-card);
   border-radius: 10px;
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
+  box-shadow: var(--shadow-popover-down);
   user-select: none;
 }
 

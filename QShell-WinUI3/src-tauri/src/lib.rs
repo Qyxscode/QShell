@@ -21,7 +21,7 @@ mod trace_route;
 mod net_tools;
 pub mod generic_terminal;
 
-use ssh::{SshManager, start_ssh_session, write_ssh_session, resize_ssh_session, close_ssh_session};
+use ssh::{SshManager, start_ssh_session, write_ssh_session, resize_ssh_session, close_ssh_session, control_ssh_connect};
 use generic_terminal::{GenericStreamManager, start_telnet_session, start_serial_session, start_local_shell_session, write_generic_session, resize_generic_session, close_generic_session};
 use config::{load_hosts_config, save_hosts_config, is_config_encrypted, unlock_config, set_config_encryption};
 use probe::{
@@ -595,6 +595,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             start_ssh_session,
+            control_ssh_connect,
             write_ssh_session,
             resize_ssh_session,
             close_ssh_session,

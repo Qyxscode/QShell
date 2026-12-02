@@ -247,6 +247,15 @@ pub async fn sftp_home_dir(
     };
 
     tokio::task::spawn_blocking(move || {
+        // OpenWrt 以 root 登录时目录为 /root，文件面板通常需要从根目录开始浏览。
+        // 以发行版指纹文件判定，命中则返回根目录；其它发行版仍回到登录目录。
+        let openwrt_like = with_sftp(&sftp_slot, &params, |sftp| {
+            Ok(sftp.stat(Path::new("/etc/openwrt_release")).is_ok()
+                || sftp.stat(Path::new("/etc/openwrt_version")).is_ok())
+        })?;
+        if openwrt_like {
+            return Ok("/".to_string());
+        }
         let path = with_sftp(&sftp_slot, &params, |sftp| {
             sftp.realpath(Path::new("."))
         })?;

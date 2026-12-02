@@ -525,7 +525,7 @@ onUnmounted(() => {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-card);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-popover-down);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -534,10 +534,6 @@ onUnmounted(() => {
 
 .picker-dropdown-panel.has-seconds {
   width: 368px;
-}
-
-[data-theme="light"] .picker-dropdown-panel {
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
 }
 
 .panel-main-content {

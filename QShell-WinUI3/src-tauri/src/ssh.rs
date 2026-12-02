@@ -35,9 +35,21 @@ pub struct SshConnectParams {
     /// 终端类型：auto / xterm-256color / xterm / vt220 / vt100 / linux / ansi
     #[serde(default)]
     pub term_type: Option<String>,
+    /// 该主机的全部候选地址（首个为默认）。空或缺失时只用 host。
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
     /// 跳板机（ProxyJump），为 None 时直连
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
+}
+
+/// 建连过程中用户对「多地址顺序尝试」的干预。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectControl {
+    /// 立即换下一个地址
+    Skip,
+    /// 放弃整个建连
+    Cancel,
 }
 
 /// 键盘交互式认证的应答器：服务器给几轮提示就回几次密码。
@@ -146,6 +158,8 @@ pub struct SshManager {
     /// 这里记录待丢弃的 id，注册前先对照一次；锁顺序统一为 sessions → pending_cancel，
     /// 两边同时持锁，避免「刚插入就被漏判」的竞态窗口。
     pub pending_cancel: Arc<Mutex<Vec<String>>>,
+    /// 多地址建连过程中「跳过 / 取消」的指令，键为 session_id。
+    pub connect_control: Arc<Mutex<HashMap<String, ConnectControl>>>,
 }
 
 impl SshManager {
@@ -153,27 +167,34 @@ impl SshManager {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pending_cancel: Arc::new(Mutex::new(Vec::new())),
+            connect_control: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
 
 /// 统一 TCP 连接：支持域名、IPv4、IPv6 字面量，并为每个地址设置连接超时，
 /// 避免不可达地址卡到系统默认的约 21 秒。
-fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
-    let addrs = (host, port)
+fn connect_tcp(host: &str, port: u16, timeout: std::time::Duration) -> Result<TcpStream, String> {
+    // 允许用户写成 [2001:db8::1] 或 2001:db8::1 两种形式。
+    let trimmed = host.trim();
+    let normalized = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let addrs = (normalized, port)
         .to_socket_addrs()
-        .map_err(|e| format!("解析地址失败 ({}:{}): {}", host, port, e))?;
+        .map_err(|e| format!("解析地址失败 ({}:{}): {}", normalized, port, e))?;
     let mut last_error = String::new();
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(8)) {
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => return Ok(stream),
             Err(e) => last_error = e.to_string(),
         }
     }
     if last_error.is_empty() {
-        Err(format!("连接失败 ({}:{}): 没有可用的地址", host, port))
+        Err(format!("连接失败 ({}:{}): 没有可用的地址", normalized, port))
     } else {
-        Err(format!("连接失败 ({}:{}): {}", host, port, last_error))
+        Err(format!("连接失败 ({}:{}): {}", normalized, port, last_error))
     }
 }
 
@@ -262,8 +283,11 @@ fn authenticate(
     Ok(())
 }
 
-fn open_direct_session(params: &SshConnectParams) -> Result<ssh2::Session, String> {
-    let tcp = connect_tcp(&params.host, params.port)?;
+fn open_direct_session(
+    params: &SshConnectParams,
+    timeout: std::time::Duration,
+) -> Result<ssh2::Session, String> {
+    let tcp = connect_tcp(&params.host, params.port, timeout)?;
     tcp.set_nodelay(true).ok();
     let mut sess = ssh2::Session::new().map_err(|e| format!("初始化 SSH 会话失败: {}", e))?;
     sess.set_tcp_stream(tcp);
@@ -285,26 +309,39 @@ fn open_direct_session(params: &SshConnectParams) -> Result<ssh2::Session, Strin
 /// 连接目标主机：有跳板机时先连跳板，再在跳板通道上跑第二层 SSH。
 /// SFTP / 监控也必须走这里，否则会绕过跳板机直连目标地址。
 pub(crate) fn open_session(params: &SshConnectParams) -> Result<ssh2::Session, String> {
+    open_session_with_timeout(params, std::time::Duration::from_secs(8))
+}
+
+/// 与 `open_session` 相同，但可指定单次 TCP 建连的超时。
+/// 多地址顺序尝试时用较短超时，避免一个不可达地址拖满整个流程。
+pub(crate) fn open_session_with_timeout(
+    params: &SshConnectParams,
+    timeout: std::time::Duration,
+) -> Result<ssh2::Session, String> {
     let proxy = match &params.proxy {
         Some(p) if !p.host.trim().is_empty() => p,
-        _ => return open_direct_session(params),
+        _ => return open_direct_session(params, timeout),
     };
 
     // 1. 连接并认证跳板机
-    let jump = open_direct_session(&SshConnectParams {
-        session_id: String::new(),
-        host: proxy.host.clone(),
-        port: proxy.port,
-        username: proxy.username.clone(),
-        password: proxy.password.clone(),
-        private_key: proxy.private_key.clone(),
-        passphrase: proxy.passphrase.clone(),
-        cols: 80,
-        rows: 24,
-        use_agent: proxy.use_agent,
-        term_type: None,
-        proxy: None,
-    })
+    let jump = open_direct_session(
+        &SshConnectParams {
+            session_id: String::new(),
+            host: proxy.host.clone(),
+            port: proxy.port,
+            username: proxy.username.clone(),
+            password: proxy.password.clone(),
+            private_key: proxy.private_key.clone(),
+            passphrase: proxy.passphrase.clone(),
+            cols: 80,
+            rows: 24,
+            use_agent: proxy.use_agent,
+            term_type: None,
+            hosts: None,
+            proxy: None,
+        },
+        timeout,
+    )
     .map_err(|e| format!("跳板机连接失败: {}", e))?;
 
     // 2. 在跳板机上开一条到目标的通道
@@ -437,7 +474,7 @@ fn resolve_term_type(requested: Option<&str>, sess: &ssh2::Session) -> String {
 pub async fn start_ssh_session(
     app: AppHandle,
     state: tauri::State<'_, SshManager>,
-    params: SshConnectParams,
+    mut params: SshConnectParams,
 ) -> Result<String, String> {
     let session_id = params.session_id.clone();
     let cols = params.cols;
@@ -446,6 +483,7 @@ pub async fn start_ssh_session(
 
     let sessions_map = state.sessions.clone();
     let pending_cancel = state.pending_cancel.clone();
+    let connect_control = state.connect_control.clone();
 
     // 清掉「上一次」留下的取消墓碑。
     //
@@ -461,11 +499,84 @@ pub async fn start_ssh_session(
         if let Some(pos) = cancelled.iter().position(|id| id == &session_id) {
             cancelled.remove(pos);
         }
+        // 上一次建连遗留的跳过/取消指令同样作废。
+        connect_control.lock().remove(&session_id);
     }
     
     // 建连、握手与认证在阻塞线程中执行
     tokio::task::spawn_blocking(move || {
-        let mut sess = open_session(&params)?;
+        // 多地址顺序尝试：首个为默认，逐个试，任一连通即用。
+        // 单地址时沿用 8 秒；多地址时压到 4 秒，避免一个黑洞地址把整个流程拖满。
+        let candidates: Vec<String> = {
+            let listed: Vec<String> = params
+                .hosts
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if listed.is_empty() {
+                vec![params.host.trim().to_string()]
+            } else {
+                listed
+            }
+        };
+        let total = candidates.len();
+        let attempt_timeout = if total > 1 {
+            std::time::Duration::from_secs(4)
+        } else {
+            std::time::Duration::from_secs(8)
+        };
+
+        let mut opened: Option<(ssh2::Session, String)> = None;
+        let mut last_error = String::new();
+        for (idx, addr) in candidates.iter().enumerate() {
+            if total > 1 {
+                if let Some(ctrl) = connect_control.lock().remove(&session_id) {
+                    match ctrl {
+                        ConnectControl::Cancel => return Err("连接已取消".to_string()),
+                        ConnectControl::Skip => { /* 直接进入本轮，下面照常尝试 */ }
+                    }
+                }
+                let _ = app.emit(
+                    "ssh-connect-attempt",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "index": idx + 1,
+                        "total": total,
+                        "address": addr,
+                    }),
+                );
+            }
+            let mut attempt = params.clone();
+            attempt.host = addr.clone();
+            match open_session_with_timeout(&attempt, attempt_timeout) {
+                Ok(sess) => {
+                    opened = Some((sess, addr.clone()));
+                    break;
+                }
+                Err(e) => {
+                    last_error = e;
+                    // 尝试期间点过「跳过」：指令已在下一轮开头读取，这里清掉残留。
+                    connect_control.lock().remove(&session_id);
+                }
+            }
+        }
+
+        let (mut sess, used_address) = match opened {
+            Some(v) => v,
+            None => {
+                return Err(if last_error.is_empty() {
+                    "没有可用的连接地址".to_string()
+                } else {
+                    format!("所有地址均连接失败：{}", last_error)
+                });
+            }
+        };
+        // 后续 SFTP / 监控 / 传输都复用这份参数，地址必须是实际连通的那一个。
+        let established_address = used_address.clone();
+        params.host = used_address;
 
         // SFTP uses a separate connection, created lazily on first use.
         let sftp_slot: Arc<Mutex<Option<SftpHandle>>> = Arc::new(Mutex::new(None));
@@ -708,10 +819,32 @@ pub async fn start_ssh_session(
             }
         });
 
-        Ok("SSH 会话建立成功".to_string())
+        // 返回实际使用的地址，前端据此显示当前线路。
+        Ok(established_address)
     })
     .await
     .map_err(|e| format!("SSH 会话任务异常: {}", e))?
+}
+
+/// 多地址顺序尝试期间的干预：`skip` 立即换下一个地址，`cancel` 放弃整次建连。
+#[tauri::command]
+pub fn control_ssh_connect(
+    state: tauri::State<'_, SshManager>,
+    session_id: String,
+    action: String,
+) -> Result<(), String> {
+    let ctrl = match action.as_str() {
+        "skip" => ConnectControl::Skip,
+        "cancel" => ConnectControl::Cancel,
+        other => return Err(format!("未知的连接控制动作: {}", other)),
+    };
+    let mut map = state.connect_control.lock();
+    // 取消优先：已经要求取消时，跳过不再覆盖它。
+    if ctrl == ConnectControl::Skip && matches!(map.get(&session_id), Some(ConnectControl::Cancel)) {
+        return Ok(());
+    }
+    map.insert(session_id, ctrl);
+    Ok(())
 }
 
 #[tauri::command]

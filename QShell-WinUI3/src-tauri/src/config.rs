@@ -84,6 +84,9 @@ pub struct HostItem {
     #[serde(default = "default_protocol")]
     pub protocol: Option<String>,
     pub host: String,
+    /// 备用连接地址（最多 4 条），主地址不可达时按顺序尝试
+    #[serde(default)]
+    pub alt_hosts: Option<Vec<String>>,
     pub port: u32,
     pub user: String,
     pub pwd: Option<String>,
