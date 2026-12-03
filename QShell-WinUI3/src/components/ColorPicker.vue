@@ -4,7 +4,8 @@
       ref="triggerRef"
       type="button"
       class="cp-trigger"
-      :style="{ backgroundColor: currentHex }"
+      :class="{ 'is-rainbow': rainbow }"
+      :style="rainbow ? undefined : { backgroundColor: currentHex }"
       :title="title"
       @click.stop="toggle"
     >
@@ -69,10 +70,13 @@ const props = withDefaults(defineProps<{
   modelValue?: string;
   presets?: string[];
   title?: string;
+  /** 触发器显示彩虹渐变而非当前颜色：用于「自定义颜色」入口，避免被误认为当前取色 */
+  rainbow?: boolean;
 }>(), {
   modelValue: "#A8C7FA",
   presets: () => [],
   title: "选择颜色",
+  rainbow: false,
 });
 
 const emit = defineEmits<{
@@ -317,6 +321,24 @@ onUnmounted(() => {
   border-color: var(--color-primary);
 }
 
+/* 彩虹触发器：表示「自定义」入口，不随当前颜色变化 */
+.cp-trigger.is-rainbow {
+  background: linear-gradient(
+    135deg,
+    #ff3b30 0%,
+    #ff9500 22%,
+    #34c759 48%,
+    #007aff 74%,
+    #af52de 100%
+  );
+  border-color: var(--border-input);
+}
+
+/* 白色高光会把彩虹压成灰调，这里弱化到只留一点立体感 */
+.cp-trigger.is-rainbow .cp-trigger-shine {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.1), transparent 40%);
+}
+
 .cp-trigger-shine {
   position: absolute;
   inset: 0;
@@ -329,7 +351,9 @@ onUnmounted(() => {
   padding: 10px;
   z-index: 10060;
   background: var(--bg-modal);
-  border: 1px solid var(--border-card);
+  /* 描边由 --border-popover 提供：暗色下是比面板更暗的一层，避免沿顶边和圆角
+     形成一条显眼的亮线；层次交给阴影承担。 */
+  border: 1px solid var(--border-popover);
   border-radius: 10px;
   box-shadow: var(--shadow-popover-down);
   user-select: none;
@@ -341,7 +365,10 @@ onUnmounted(() => {
   border-radius: 6px;
   cursor: crosshair;
   overflow: hidden;
-  border: 1px solid var(--border-capsule);
+  /* 不用 border：Chromium 在「圆角 + overflow:hidden + 半透明白色 border + 渐变背景」
+     的组合下，右边缘 1px 会渲染成一条亮灰线（左侧正常）。改 inset 暗描边，
+     既保留边缘收口，也不会产生亮线。 */
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.22);
 }
 
 .cp-sv-cursor {

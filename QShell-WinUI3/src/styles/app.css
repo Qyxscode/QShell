@@ -129,6 +129,11 @@ button {
   --color-warning: #d97706;
   --color-warning-bg: rgba(217, 119, 6, 0.12);
 
+  /* 浮层描边：暗色下用「比面板更暗」的描边，让浮层靠阴影与底色差拉开层次。
+     若用半透明白（--border-capsule）会在深色面板四周形成一圈显眼的亮线。
+     亮色在 light 变量块中改为低透明度黑描边。 */
+  --border-popover: rgba(0, 0, 0, 0.32);
+
   /* 浮层与卡片阴影：暗色依赖阴影拉开层次，亮色在 light 变量块中改为低透明度近距离投影 */
   --shadow-popover-up: 0 -8px 24px rgba(0, 0, 0, 0.35);
   --shadow-popover-down: 0 8px 24px rgba(0, 0, 0, 0.38);
@@ -161,6 +166,7 @@ button {
   --border-card: #CDCDD3;
   --border-capsule: rgba(0, 0, 0, 0.08);
   --border-input: #C4C4CA;
+  --border-popover: rgba(0, 0, 0, 0.10);
 
   --text-main: #1D1D20;
   --text-title: #111114;
@@ -4186,6 +4192,62 @@ html.window-resizing .workspace-layout {
   margin: 4px 2px; 
 }
 
+/* 右键菜单二级菜单（多 IP 主机的地址列表）：浮于一级菜单之上，
+   宽度随地址长度自适应，避免地址被截断 */
+.context-submenu {
+  position: fixed;
+  z-index: 900001;
+  min-width: 176px;
+  max-width: 460px;
+  padding: 5px;
+  background: var(--bg-modal);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-btn);
+  box-shadow: var(--shadow-popover-down);
+}
+
+.menu-item.has-submenu {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.menu-item.has-submenu.is-open {
+  background: var(--bg-capsule-hover);
+  color: var(--color-primary);
+}
+
+.menu-item-caret {
+  flex: 0 0 auto;
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.55;
+}
+
+.submenu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+
+.submenu-addr {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11.5px;
+}
+
+.submenu-tag {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-capsule);
+  color: var(--text-sub);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
 [data-theme="light"] .context-menu {
   background: var(--bg-card);
   border-color: var(--border-card);
@@ -5164,8 +5226,177 @@ input[type="checkbox"]:checked {
    1:1 对标 ssh8.py TerminalSettingsDialog MD3 偏好设置专用表单样式
    ========================================================================= */
 .settings-modal-card {
-  width: 490px;
+  width: 760px;
   max-width: 95vw;
+}
+
+/* ===== 偏好设置：分区卡片布局 =====
+   每个分组是一张卡片，卡片内为两列栅格，字段标签在上、控件在下，
+   避免旧版「标签右对齐 + 控件宽度参差」造成的杂乱感。 */
+.settings-modal-card .settings-form-body {
+  padding: 16px 20px 18px;
+  gap: 12px;
+  max-height: calc(100vh - 190px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.settings-section {
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  padding: 14px 16px 16px;
+}
+
+.settings-section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.settings-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-title);
+  letter-spacing: 0.3px;
+}
+
+.settings-section-desc {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+/* 分区内统一单列：标签固定宽度、左对齐，控件占满剩余宽度。
+   两列栅格会让窄控件（下拉、步进器）和宽控件（色板、按钮组）在同列里
+   各占不同宽度，标签与控件又不在同一基线，读起来是散的。 */
+.settings-section-grid,
+.settings-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-section-grid > .settings-form-row,
+.settings-group-body > .settings-form-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+}
+
+.settings-section-grid .settings-form-label,
+.settings-group-body .settings-form-label {
+  width: 104px;
+  min-width: 104px;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-sub);
+}
+
+.settings-section-grid .settings-form-field,
+.settings-group-body .settings-form-field {
+  flex: 1;
+  min-width: 0;
+  /* 下拉框与输入框铺满整行会显得松垮，限制在阅读舒适的宽度内 */
+  max-width: 360px;
+}
+
+/* 卡片内的折叠子标题：改为细虚线分隔，不再用整块横条 */
+.settings-section-grid > .settings-group-title {
+  margin: 4px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px dashed var(--border-card);
+  font-size: 11.5px;
+  color: var(--text-sub);
+}
+
+/* 主题选择：标签并入左侧标签列，右侧五列网格，名称不再被截断 */
+.settings-section-grid > .theme-preset-block {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.settings-section-grid .theme-preset-block .settings-form-label {
+  width: 104px;
+  min-width: 104px;
+  text-align: left;
+  /* 与主题卡内文字基线对齐，而不是贴到卡片顶边 */
+  padding-top: 10px;
+}
+
+.settings-section-grid .theme-preset-grid {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  justify-content: stretch;
+}
+
+.settings-section-grid .theme-preset-btn {
+  width: 100%;
+  align-items: stretch;
+  gap: 7px;
+  padding: 10px 10px 9px;
+  border-radius: 8px;
+}
+
+.settings-section-grid .theme-preset-name {
+  font-size: 11.5px;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.settings-section-grid .theme-preset-swatches {
+  gap: 5px;
+}
+
+.settings-section-grid .theme-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+/* 背景图行：按钮与标签同一基线；无标签的路径/提示行缩进到控件列起点 */
+.settings-section-grid .bg-image-row {
+  align-items: center;
+}
+
+.settings-section-grid .bg-image-row .settings-form-label {
+  padding-top: 0;
+}
+
+.settings-section .bg-image-path-line,
+.settings-section .bg-image-hint-line {
+  margin-left: 116px;
+  margin-top: -4px;
+  margin-bottom: 0;
+}
+
+/* 底部按钮：与其它弹窗一致，「取消」保留危险色以示区分，
+   两个按钮强制同高同宽，避免并排时显得一大一小。 */
+.settings-modal-card .modal-footer .btn-cancel,
+.settings-modal-card .modal-footer .btn-confirm {
+  height: 32px;
+  min-width: 84px;
+  padding: 0 18px;
+  box-sizing: border-box;
+  font-size: 12px;
+  justify-content: center;
+}
+
+/* 偏好设置弹窗标题栏：内容分组密集，顶部需要更明确的呼吸区，单独加高 */
+.settings-modal-card .modal-header {
+  height: 54px;
+  padding: 0 20px;
+}
+
+.settings-modal-card .modal-title {
+  font-size: 14px;
+  letter-spacing: 0.2px;
 }
 
 .settings-form-body {
@@ -5530,6 +5761,8 @@ input.modal-input[type="number"]:not(.spin-input) {
   cursor: pointer;
   transition: transform 0.15s ease, border-color 0.15s ease;
   padding: 0;
+  /* 白色/黑色色块与底色接近时靠内描边界定轮廓，否则像是缺了一块 */
+  box-shadow: inset 0 0 0 1px var(--border-card);
 }
 
 .color-swatch-btn.active {
@@ -5578,11 +5811,11 @@ input.modal-input[type="number"]:not(.spin-input) {
   pointer-events: none;
 }
 
-/* 1:1 对标 ssh8.py btn_backup_center */
+/* 1:1 对标 ssh8.py btn_backup_center
+   独立成分区卡片后不再需要顶部的虚线分隔与额外内边距 */
 .backup-entry-row {
-  margin-top: 6px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border-card);
+  margin-top: 0;
+  padding-top: 0;
   width: 100%;
 }
 
@@ -9619,22 +9852,6 @@ body,
   justify-content: center;
   align-items: center;
 }
-/* 配色主题：标签与卡片分两列，卡片左缘与下方输入框对齐 */
-.theme-preset-block {
-  display: grid !important;
-  grid-template-columns: 100px 1fr;
-  gap: 12px;
-  align-items: start;
-  width: 100% !important;
-}
-
-.theme-preset-block .settings-form-label {
-  width: auto !important;
-  text-align: right !important;
-  padding-top: 6px;
-  align-self: auto !important;
-}
-
 .theme-preset-grid {
   width: 100% !important;
 }

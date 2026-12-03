@@ -1639,7 +1639,8 @@ function executeThemeChange() {
     terminalSettings.value.terminal_bg_color = variant.term.background;
     terminalSettings.value.terminal_fg_color = variant.term.foreground;
     userFgColor.value = variant.term.foreground;
-    terminalSettings.value.accent_color = variant.primary;
+    // 同理：切明暗不吞掉用户自定义的强调色
+    terminalSettings.value.accent_color = userAccentColor.value || variant.primary;
     applyTerminalSettings(false);
   }
 }
@@ -1649,6 +1650,10 @@ let themeTransitionToken = 0;
 
 // --- 配色主题预设 ---
 const themePresetId = ref("default");
+/** 用户显式选择的强调色；为空表示「跟随主题」。
+ *  不能直接拿 terminalSettings.accent_color 当判据：它会被主题预设改写成主题主色，
+ *  启动时再据此回存配置就会把用户选的颜色冲掉。 */
+const userAccentColor = ref("");
 
 async function applyThemePreset(id: string, persist = true) {
   const preset = findThemePreset(id);
@@ -1657,8 +1662,8 @@ async function applyThemePreset(id: string, persist = true) {
   // 明暗由顶栏控制，主题提供暗/亮两版配色
   const isDark = themeMode.value === "dark";
   const variant = themeVariant(preset, isDark);
-  // 强调色跟随主题主色（用户之后仍可单独微调）
-  terminalSettings.value.accent_color = variant.primary;
+  // 强调色：用户自定义过就保留，否则跟随主题主色
+  terminalSettings.value.accent_color = userAccentColor.value || variant.primary;
   // 终端配色跟随主题
   terminalSettings.value.term_bg_mode = isDark ? "dark" : "light";
   terminalSettings.value.terminal_bg_color = variant.term.background;
@@ -3455,6 +3460,48 @@ const contextMenu = ref({
 function sessionCountForHost(h: HostItem): number {
   return sessions.value.filter(s => isSameHost(s.host, h)).length;
 }
+
+// 右键菜单「复制主机 IP 地址」的二级菜单：多地址时列出每个地址，避免一次性铺在菜单里
+const copyIpSubRef = ref<HTMLElement | null>(null);
+const copyIpSub = ref({ show: false, x: 0, y: 0 });
+let copyIpSubTimer: number | null = null;
+const copyIpSubAddresses = computed(() => hostAddresses(contextMenu.value.targetHost));
+
+function clearCopyIpSubTimer() {
+  if (copyIpSubTimer !== null) {
+    window.clearTimeout(copyIpSubTimer);
+    copyIpSubTimer = null;
+  }
+}
+
+/** 紧贴父项右侧展开；贴近窗口右/下边缘时翻转到左侧并上移。 */
+function openCopyIpSub(e: MouseEvent) {
+  clearCopyIpSubTimer();
+  const anchor = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  copyIpSub.value = { show: true, x: anchor.right + 2, y: Math.max(8, anchor.top - 6) };
+  nextTick(() => {
+    const sub = copyIpSubRef.value;
+    if (!sub) return;
+    const rect = sub.getBoundingClientRect();
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    let x = anchor.right + 2;
+    if (x + rect.width > winW - 8) x = Math.max(8, anchor.left - rect.width - 2);
+    let y = anchor.top - 6;
+    if (y + rect.height > winH - 8) y = Math.max(8, winH - rect.height - 8);
+    copyIpSub.value = { show: true, x, y };
+  });
+}
+
+/** 指针离开父项与子菜单后延迟收起，留出横向移动的余量。 */
+function scheduleCloseCopyIpSub() {
+  clearCopyIpSubTimer();
+  copyIpSubTimer = window.setTimeout(() => {
+    copyIpSub.value.show = false;
+    copyIpSubTimer = null;
+  }, 200);
+}
+
 function openContextMenu(
   e: MouseEvent,
   type: "host" | "group" | "tab" | "terminal" | "sftp_item" | "sftp_bg" | "memo_item" | "memo_group" | "memo_bg",
@@ -3468,6 +3515,9 @@ function openContextMenu(
 ) {
   e.preventDefault();
   e.stopPropagation();
+  // 上一次的地址子菜单不跨菜单保留
+  copyIpSub.value.show = false;
+  clearCopyIpSubTimer();
   // 终端右键：必须落在有存活会话的窗格上（按窗格判断，而不是全局活动会话）
   if (type === "terminal") {
     const hitEl = (e.target as HTMLElement)?.closest(".pane-slot-box") as HTMLElement | null;
@@ -3530,6 +3580,8 @@ function handleGlobalMousedownCapture(e: MouseEvent) {
 }
 function closeContextMenu() {
   contextMenu.value.show = false;
+  copyIpSub.value.show = false;
+  clearCopyIpSubTimer();
 }
 
 function toggleTerminalReadOnly() {
@@ -7216,12 +7268,24 @@ async function loadConfig() {
       if (cfg.settings.minimize_to_tray !== undefined) terminalSettings.value.minimize_to_tray = !!cfg.settings.minimize_to_tray;
       if (cfg.settings.autostart_enabled !== undefined) autostartPreferred.value = !!cfg.settings.autostart_enabled;
       if (cfg.settings.session_log_enabled !== undefined) sessionLogEnabled.value = !!cfg.settings.session_log_enabled;
+      // 强调色必须在 applyThemePreset 之前还原：该函数会用主题主色写 terminalSettings，
+      // 进而触发一次落盘；若先切主题再读 accent_color，用户色会被主题色顶掉。
+      {
+        const storedAccent = (cfg.settings.accent_color || "").trim();
+        const presetForAccent = findThemePreset(cfg.settings.theme_preset || themePresetId.value);
+        const isDarkNow = document.documentElement.getAttribute("data-theme") === "dark";
+        const themePrimary = themeVariant(presetForAccent, isDarkNow).primary;
+        // 旧版本在「跟随主题」时也写入了主题主色，与主题主色相同即视为未自定义
+        userAccentColor.value =
+          storedAccent && storedAccent.toLowerCase() !== themePrimary.toLowerCase() ? storedAccent : "";
+        terminalSettings.value.accent_color = userAccentColor.value || themePrimary;
+      }
       if (cfg.settings.theme_preset) {
         void applyThemePreset(cfg.settings.theme_preset, false);
       }
       if (cfg.settings.auto_reconnect !== undefined) autoReconnectEnabled.value = !!cfg.settings.auto_reconnect;
       if (cfg.settings.session_restore_enabled !== undefined) sessionRestoreEnabled.value = !!cfg.settings.session_restore_enabled;
-      if (cfg.settings.accent_color) terminalSettings.value.accent_color = cfg.settings.accent_color;
+      applyAccentColor(terminalSettings.value.accent_color);
       if (cfg.settings.terminal_bg_image_fit) {
         terminalSettings.value.bg_image_fit = cfg.settings.terminal_bg_image_fit;
       }
@@ -7339,13 +7403,36 @@ function applyAccentColor(value?: string) {
 }
 
 function setAccentColor(value: string) {
+  userAccentColor.value = value;
   terminalSettings.value.accent_color = value;
   applyAccentColor(value);
 }
 
+/** 打开偏好设置时的强调色快照：点「取消」要能退回打开前的样子 */
+const accentSnapshot = ref("");
+
+function openTerminalSettings() {
+  accentSnapshot.value = userAccentColor.value;
+  showTerminalSettingsModal.value = true;
+}
+
+function cancelTerminalSettings() {
+  userAccentColor.value = accentSnapshot.value;
+  const preset = findThemePreset(themePresetId.value);
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  terminalSettings.value.accent_color = accentSnapshot.value || themeVariant(preset, isDark).primary;
+  applyAccentColor(terminalSettings.value.accent_color);
+  showTerminalSettingsModal.value = false;
+}
+
 function resetAccentColor() {
-  terminalSettings.value.accent_color = "";
-  applyAccentColor("");
+  // 回到「跟随主题」：清掉用户选择，显示值直接取当前主题主色
+  userAccentColor.value = "";
+  const preset = findThemePreset(themePresetId.value);
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const primary = themeVariant(preset, isDark).primary;
+  terminalSettings.value.accent_color = primary;
+  applyAccentColor(primary);
 }
 
 function openBackupFromSettings() {
@@ -7609,9 +7696,13 @@ function applyTerminalSettings(closeModal: boolean | MouseEvent = true) {
   configData.value.settings.terminal_bg_image_auto_fg = terminalSettings.value.bg_image_auto_fg;
   configData.value.settings.output_highlight = terminalSettings.value.output_highlight;
   configData.value.settings.minimize_to_tray = terminalSettings.value.minimize_to_tray;
-  configData.value.settings.accent_color = terminalSettings.value.accent_color;
+  // 存用户选择本身：跟随主题时留空，避免下次启动把主题主色误当成用户自定义
+  configData.value.settings.accent_color = userAccentColor.value;
   applyAccentColor(terminalSettings.value.accent_color);
-  invoke("save_hosts_config", { config: configData.value });
+  // 写盘失败（例如配置已加密且未解锁）不能静默吞掉，否则用户以为已保存
+  void invoke("save_hosts_config", { config: configData.value }).catch((e) => {
+    console.warn("[settings] 保存配置失败:", e);
+  });
   if (shouldClose) {
     showTerminalSettingsModal.value = false;
   }
@@ -11215,7 +11306,7 @@ onUnmounted(() => {
 
         <button 
           :class="['top-icon-btn', showTerminalSettingsModal ? 'active' : '']"
-          @click="showTerminalSettingsModal = true"
+          @click="openTerminalSettings"
           title="首选项与终端设置"
         >
           <Icons name="settings" size="24" />
@@ -13204,10 +13295,48 @@ onUnmounted(() => {
       <template v-if="contextMenu.targetType === 'host'">
         <div class="menu-item" @click="openSession(contextMenu.targetHost!)">连接此主机</div>
         <div class="menu-item" @click="openEditHostModal(contextMenu.targetHost!, 'connection')">编辑主机配置</div>
-        <div class="menu-item" @click="copyText(contextMenu.targetHost!.host)">复制主机 IP 地址</div>
+        <div
+          v-if="copyIpSubAddresses.length > 1"
+          class="menu-item has-submenu"
+          :class="{ 'is-open': copyIpSub.show }"
+          @mouseenter="openCopyIpSub"
+          @mouseleave="scheduleCloseCopyIpSub"
+          @click.stop="copyIpSub.show ? copyText(copyIpSubAddresses[0]) : openCopyIpSub($event)"
+        >
+          <span>复制主机 IP 地址</span>
+          <span class="menu-item-caret">›</span>
+        </div>
+        <div v-else class="menu-item" @click="copyText(contextMenu.targetHost!.host)">复制主机 IP 地址</div>
         <div class="menu-divider"></div>
         <div class="menu-item danger" @click="deleteHost(contextMenu.targetHost!)">删除主机</div>
       </template>
+
+      <!-- 主机多地址时的「复制主机 IP 地址」二级菜单 -->
+      <div
+        v-if="copyIpSub.show"
+        ref="copyIpSubRef"
+        class="context-submenu"
+        :style="{ left: copyIpSub.x + 'px', top: copyIpSub.y + 'px' }"
+        @mouseenter="clearCopyIpSubTimer"
+        @mouseleave="scheduleCloseCopyIpSub"
+      >
+        <div
+          v-for="(addr, idx) in copyIpSubAddresses"
+          :key="addr"
+          class="menu-item submenu-item"
+          :title="addr"
+          @click="copyText(addr)"
+        >
+          <span class="submenu-addr">{{ addr }}</span>
+          <span v-if="idx === 0" class="submenu-tag">主地址</span>
+        </div>
+        <div class="menu-divider"></div>
+        <div
+          class="menu-item submenu-item"
+          title="每行一个地址"
+          @click="copyText(copyIpSubAddresses.join('\n'))"
+        >复制全部地址</div>
+      </div>
 
       <!-- 设备树分组与空白处右键选项 -->
       <template v-else-if="contextMenu.targetType === 'group'">
@@ -14499,14 +14628,19 @@ onUnmounted(() => {
 
     <!-- 弹窗 7：终端偏好与备份设置 (1:1 严格对标 ssh8.py TerminalSettingsDialog) -->
     <Transition name="modal-fade">
-    <div v-if="showTerminalSettingsModal" class="modal-overlay" @mousedown.self="showTerminalSettingsModal = false">
+    <div v-if="showTerminalSettingsModal" class="modal-overlay" @mousedown.self="cancelTerminalSettings">
       <div class="modal-card settings-modal-card">
         <div class="modal-header">
           <span class="modal-title">终端偏好与备份设置</span>
-          <span class="modal-close" @click="showTerminalSettingsModal = false">✕</span>
+          <span class="modal-close" @click="cancelTerminalSettings">✕</span>
         </div>
         <div class="modal-body settings-form-body">
-          <div class="settings-group-title">外观</div>
+          <section class="settings-section">
+          <div class="settings-section-head">
+            <span class="settings-section-title">外观</span>
+            <span class="settings-section-desc">配色主题、字体、光标与终端底色</span>
+          </div>
+          <div class="settings-section-grid">
           <!-- 配色主题预设 -->
           <div class="theme-preset-block">
             <label class="settings-form-label">配色主题:</label>
@@ -14693,6 +14827,7 @@ onUnmounted(() => {
                 :model-value="terminalSettings.terminal_fg_color"
                 :presets="terminalSettings.term_bg_mode === 'dark' ? darkPresetColors : lightPresetColors"
                 title="自定义终端文字颜色"
+                rainbow
                 @update:model-value="setTerminalFgColor($event)"
               />
             </div>
@@ -14750,7 +14885,15 @@ onUnmounted(() => {
           </div>
 
           </div>
-          <div class="settings-group-title">行为</div>
+          </div>
+          </section>
+
+          <section class="settings-section">
+          <div class="settings-section-head">
+            <span class="settings-section-title">行为</span>
+            <span class="settings-section-desc">启动、关闭与界面动效</span>
+          </div>
+          <div class="settings-section-grid">
           <!-- 8. 开机启动 -->
           <div class="settings-form-row">
             <label class="settings-form-label">开机启动:</label>
@@ -14793,8 +14936,15 @@ onUnmounted(() => {
               </label>
             </div>
           </div>
+          </div>
+          </section>
 
-          <div class="settings-group-title">数据与安全</div>
+          <section class="settings-section">
+          <div class="settings-section-head">
+            <span class="settings-section-title">数据与安全</span>
+            <span class="settings-section-desc">配置文件加密状态</span>
+          </div>
+          <div class="settings-section-grid">
           <!-- 11. 配置加密（主密码） -->
           <div class="settings-form-row">
             <label class="settings-form-label">配置加密:</label>
@@ -14811,8 +14961,15 @@ onUnmounted(() => {
               </span>
             </div>
           </div>
+          </div>
+          </section>
 
-          <div class="settings-group-title">关于</div>
+          <section class="settings-section">
+          <div class="settings-section-head">
+            <span class="settings-section-title">关于</span>
+            <span class="settings-section-desc">版本与更新</span>
+          </div>
+          <div class="settings-section-grid">
           <!-- 12. 版本更新 -->
           <div class="settings-form-row">
             <label class="settings-form-label">版本更新:</label>
@@ -14875,17 +15032,26 @@ onUnmounted(() => {
             </div>
           </div>
           </div>
+          </div>
+          </section>
 
-          <div class="settings-group-title">备份与恢复</div>
-          <!-- 9. 备份相关入口 -->
+          <section class="settings-section">
+          <div class="settings-section-head">
+            <span class="settings-section-title">备份与恢复</span>
+            <span class="settings-section-desc">本地备份与 WebDAV 云同步</span>
+          </div>
+          <div class="settings-section-grid">
+          <!-- 备份相关入口 -->
           <div class="backup-entry-row">
             <button type="button" class="btn-backup-center" @click="openBackupFromSettings">
               备份相关 (本地备份 / WebDAV 云同步)
             </button>
           </div>
+          </div>
+          </section>
         </div>
         <div class="modal-footer">
-          <button class="btn-cancel" @click="showTerminalSettingsModal = false">取消</button>
+          <button class="btn-cancel" @click="cancelTerminalSettings">取消</button>
           <button class="btn-confirm" @click="applyTerminalSettings">保存</button>
         </div>
       </div>
