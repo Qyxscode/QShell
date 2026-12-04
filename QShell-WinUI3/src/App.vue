@@ -1655,7 +1655,7 @@ const themePresetId = ref("default");
  *  启动时再据此回存配置就会把用户选的颜色冲掉。 */
 const userAccentColor = ref("");
 
-async function applyThemePreset(id: string, persist = true) {
+async function applyThemePreset(id: string, persist = true, resetTerminalPalette = true) {
   const preset = findThemePreset(id);
   themePresetId.value = preset.id;
   document.documentElement.setAttribute("data-theme-preset", preset.id);
@@ -1664,13 +1664,16 @@ async function applyThemePreset(id: string, persist = true) {
   const variant = themeVariant(preset, isDark);
   // 强调色：用户自定义过就保留，否则跟随主题主色
   terminalSettings.value.accent_color = userAccentColor.value || variant.primary;
-  // 终端配色跟随主题
-  terminalSettings.value.term_bg_mode = isDark ? "dark" : "light";
-  terminalSettings.value.terminal_bg_color = variant.term.background;
-  terminalSettings.value.terminal_fg_color = variant.term.foreground;
-  // 换配色主题 = 重置文字色基准（之后日夜切换从这套主题色派生）
-  userFgColor.value = variant.term.foreground;
-  applyTerminalSettings(false);
+  // 主动切换主题才重置终端配色；启动恢复配置时传 false，保留用户自己保存的颜色
+  if (resetTerminalPalette) {
+    // 终端配色跟随主题
+    terminalSettings.value.term_bg_mode = isDark ? "dark" : "light";
+    terminalSettings.value.terminal_bg_color = variant.term.background;
+    terminalSettings.value.terminal_fg_color = variant.term.foreground;
+    // 换配色主题 = 重置文字色基准（之后日夜切换从这套主题色派生）
+    userFgColor.value = variant.term.foreground;
+  }
+  applyTerminalSettings(false, persist);
 
   if (persist && configData.value.settings) {
     configData.value.settings.theme_preset = preset.id;
@@ -5471,7 +5474,9 @@ async function saveHostForm() {
     showAppToast(
       msg.includes("CONFIG_LOCKED")
         ? "配置已加密且尚未解锁，本次修改未写入磁盘"
-        : `保存主机失败：${msg || "未知错误"}`,
+        : msg.includes("CONFIG_CORRUPT")
+          ? "配置文件已损坏，已停止写入以保护原有数据，本次修改未保存"
+          : `保存主机失败：${msg || "未知错误"}`,
       "error",
     );
     return;
@@ -7185,6 +7190,26 @@ async function installUpdate() {
   }
 }
 
+/**
+ * 配置文件无法解析时的处理。
+ * 后端此时已另存原件并禁止写盘，这里必须让用户明确选择，绝不能静默以空配置覆盖。
+ */
+async function handleCorruptConfig() {
+  const reset = window.confirm(
+    "配置文件无法解析。\n\n为避免覆盖原有数据，本次会话已停止写入配置，原文件已在同一目录另存备份。\n\n是否以空配置重新开始？选择「取消」将保留原文件，本次会话只读。",
+  );
+  if (!reset) {
+    showAppToast("配置文件已损坏，本次会话处于只读状态", "error");
+    return;
+  }
+  try {
+    await invoke("reset_corrupt_config");
+    showAppToast("损坏的配置已备份，将以空配置重新开始", "info");
+  } catch (e: any) {
+    showAppToast(`重建配置失败：${String(e ?? "未知错误")}`, "error");
+  }
+}
+
 // --- 配置加载 (支持在浏览器直接开发预览与调试) ---
 async function loadConfig() {
   try {
@@ -7192,14 +7217,20 @@ async function loadConfig() {
     if (isTauri) {
       try {
         cfg = await invoke<AppConfig>("load_hosts_config");
-      } catch (lockError: any) {
-        if (String(lockError).includes("CONFIG_LOCKED")) {
+      } catch (loadError: any) {
+        const loadMsg = String(loadError ?? "");
+        if (loadMsg.includes("CONFIG_LOCKED")) {
           // 配置已加密且尚未解锁：弹出解锁框，解锁成功后会重新 loadConfig
           configLocked.value = true;
           unlockModalShow.value = true;
           return;
         }
-        throw lockError;
+        if (loadMsg.includes("CONFIG_CORRUPT")) {
+          // 后端已禁止写盘并另存了原件，这里询问用户如何处理
+          await handleCorruptConfig();
+          return;
+        }
+        throw loadError;
       }
     } else {
       const localStr = localStorage.getItem("qshell_mock_config");
@@ -7280,9 +7311,6 @@ async function loadConfig() {
           storedAccent && storedAccent.toLowerCase() !== themePrimary.toLowerCase() ? storedAccent : "";
         terminalSettings.value.accent_color = userAccentColor.value || themePrimary;
       }
-      if (cfg.settings.theme_preset) {
-        void applyThemePreset(cfg.settings.theme_preset, false);
-      }
       if (cfg.settings.auto_reconnect !== undefined) autoReconnectEnabled.value = !!cfg.settings.auto_reconnect;
       if (cfg.settings.session_restore_enabled !== undefined) sessionRestoreEnabled.value = !!cfg.settings.session_restore_enabled;
       applyAccentColor(terminalSettings.value.accent_color);
@@ -7302,6 +7330,13 @@ async function loadConfig() {
       if (storedBgImage) {
         await setTerminalBackgroundImage(storedBgImage, false);
       }
+      // 主题预设必须等所有设置回填完成后再套用，且不重置终端配色：
+      // 否则启动瞬间就用主题色覆盖掉用户保存的文字色 / 背景色。
+      if (cfg.settings.theme_preset) {
+        await applyThemePreset(cfg.settings.theme_preset, false, false);
+      }
+      // 只施加到界面，不回写配置：此刻回写会用默认值覆盖磁盘上的真实设置。
+      applyTerminalSettings(false, false);
       if (cfg.settings.webdav) {
         backupModal.value.webdav_url = cfg.settings.webdav.url || "";
         backupModal.value.webdav_user = cfg.settings.webdav.user || "";
@@ -7408,20 +7443,52 @@ function setAccentColor(value: string) {
   applyAccentColor(value);
 }
 
-/** 打开偏好设置时的强调色快照：点「取消」要能退回打开前的样子 */
+/** 打开偏好设置时的快照：点「取消」要能退回打开前的样子 */
 const accentSnapshot = ref("");
+type SettingsSnapshot = {
+  terminal: typeof terminalSettings.value;
+  appFont: string;
+  userFg: string;
+  presetId: string;
+  bgImage: string;
+  bgLuminance: number;
+};
+const settingsSnapshot = ref<SettingsSnapshot | null>(null);
 
 function openTerminalSettings() {
   accentSnapshot.value = userAccentColor.value;
+  settingsSnapshot.value = {
+    terminal: { ...terminalSettings.value },
+    appFont: appFontFamily.value,
+    userFg: userFgColor.value,
+    presetId: themePresetId.value,
+    bgImage: terminalBgImageData.value,
+    bgLuminance: terminalBgImageLuminance.value,
+  };
   showTerminalSettingsModal.value = true;
 }
 
 function cancelTerminalSettings() {
+  const snap = settingsSnapshot.value;
+  // 先整体还原内存中的设置，再处理主题，避免落盘时写进「取消掉」的值
+  if (snap) {
+    Object.assign(terminalSettings.value, snap.terminal);
+    applyAppFont(snap.appFont);
+    userFgColor.value = snap.userFg;
+    terminalBgImageData.value = snap.bgImage;
+    terminalBgImageLuminance.value = snap.bgLuminance;
+  }
   userAccentColor.value = accentSnapshot.value;
+  // 主题在弹窗内只改内存，撤销时还原即可，不落盘（不重置终端配色）
+  if (snap && snap.presetId !== themePresetId.value) {
+    void applyThemePreset(snap.presetId, false, false);
+  }
   const preset = findThemePreset(themePresetId.value);
   const isDark = document.documentElement.getAttribute("data-theme") === "dark";
   terminalSettings.value.accent_color = accentSnapshot.value || themeVariant(preset, isDark).primary;
-  applyAccentColor(terminalSettings.value.accent_color);
+  // 只应用到界面，不落盘：取消意味着丢弃本次全部改动
+  applyTerminalSettings(false, false);
+  settingsSnapshot.value = null;
   showTerminalSettingsModal.value = false;
 }
 
@@ -7572,7 +7639,8 @@ async function chooseTerminalBackgroundImage() {
     title: "选择终端背景图",
   });
   if (!path) return;
-  await setTerminalBackgroundImage(path);
+  // 弹窗内只做预览，落盘交给「保存」，这样点「取消」能完整撤回
+  await setTerminalBackgroundImage(path, false);
 }
 
 async function setTerminalBackgroundImage(path: string, persist = true) {
@@ -7600,7 +7668,8 @@ function removeTerminalBackgroundImage() {
   terminalSettings.value.custom_bg_image = "";
   terminalBgImageData.value = "";
   terminalBgImageLuminance.value = 0;
-  applyTerminalSettings(false);
+  // 同样只做预览，落盘交给「保存」
+  applyTerminalSettings(false, false);
 }
 
 function updateTerminalBackgroundPreview() {
@@ -7611,7 +7680,7 @@ function updateTerminalBackgroundPreview() {
   applyTerminalBackgroundToAll();
 }
 
-function applyTerminalSettings(closeModal: boolean | MouseEvent = true) {
+function applyTerminalSettings(closeModal: boolean | MouseEvent = true, persist = true) {
   const shouldClose = typeof closeModal === "boolean" ? closeModal : true;
   const isDark = terminalSettings.value.term_bg_mode === "dark";
   // 配色主题（solarized / dracula / nord…）会把终端底色写进 terminal_bg_color，
@@ -7676,33 +7745,40 @@ function applyTerminalSettings(closeModal: boolean | MouseEvent = true) {
     }
   });
 
-  if (!configData.value.settings) configData.value.settings = {};
-  configData.value.settings.app_font_family = appFontFamily.value;
-  configData.value.settings.font_family = terminalSettings.value.font_family;
-  configData.value.settings.font_size = terminalSettings.value.font_size;
-  configData.value.settings.is_bold = terminalSettings.value.is_bold;
-  configData.value.settings.cursor_style = terminalSettings.value.cursor_style;
-  configData.value.settings.cursor_blink = terminalSettings.value.cursor_blink;
-  configData.value.settings.blink_interval = terminalSettings.value.blink_interval;
-  configData.value.settings.terminal_bg_mode = terminalSettings.value.term_bg_mode;
-  configData.value.settings.terminal_fg_color = fgCol;
-  // 记住用户原始选择：主题切换时用它重新派生显示色，而不是拿派生结果当基准
-  configData.value.settings.terminal_fg_user_color = userFgColor.value || fgCol;
-  configData.value.settings.terminal_bg_color = bgCol;
-  configData.value.settings.custom_bg_image = terminalSettings.value.custom_bg_image;
-  configData.value.settings.terminal_bg_image = terminalSettings.value.custom_bg_image;
-  configData.value.settings.terminal_bg_image_fit = terminalSettings.value.bg_image_fit;
-  configData.value.settings.terminal_bg_image_dim = terminalSettings.value.bg_image_dim;
-  configData.value.settings.terminal_bg_image_auto_fg = terminalSettings.value.bg_image_auto_fg;
-  configData.value.settings.output_highlight = terminalSettings.value.output_highlight;
-  configData.value.settings.minimize_to_tray = terminalSettings.value.minimize_to_tray;
-  // 存用户选择本身：跟随主题时留空，避免下次启动把主题主色误当成用户自定义
-  configData.value.settings.accent_color = userAccentColor.value;
   applyAccentColor(terminalSettings.value.accent_color);
-  // 写盘失败（例如配置已加密且未解锁）不能静默吞掉，否则用户以为已保存
-  void invoke("save_hosts_config", { config: configData.value }).catch((e) => {
-    console.warn("[settings] 保存配置失败:", e);
-  });
+  // persist=false 用于启动恢复与「取消」回滚：只应用到界面，不写回配置也不落盘。
+  // 启动时若照常回写，尚未回填的字段会用默认值覆盖磁盘上的真实设置。
+  if (persist) {
+    if (!configData.value.settings) configData.value.settings = {};
+    configData.value.settings.app_font_family = appFontFamily.value;
+    configData.value.settings.font_family = terminalSettings.value.font_family;
+    configData.value.settings.font_size = terminalSettings.value.font_size;
+    configData.value.settings.is_bold = terminalSettings.value.is_bold;
+    configData.value.settings.cursor_style = terminalSettings.value.cursor_style;
+    configData.value.settings.cursor_blink = terminalSettings.value.cursor_blink;
+    configData.value.settings.blink_interval = terminalSettings.value.blink_interval;
+    configData.value.settings.terminal_bg_mode = terminalSettings.value.term_bg_mode;
+    configData.value.settings.terminal_fg_color = fgCol;
+    // 记住用户原始选择：主题切换时用它重新派生显示色，而不是拿派生结果当基准
+    configData.value.settings.terminal_fg_user_color = userFgColor.value || fgCol;
+    configData.value.settings.terminal_bg_color = bgCol;
+    configData.value.settings.custom_bg_image = terminalSettings.value.custom_bg_image;
+    configData.value.settings.terminal_bg_image = terminalSettings.value.custom_bg_image;
+    configData.value.settings.terminal_bg_image_fit = terminalSettings.value.bg_image_fit;
+    configData.value.settings.terminal_bg_image_dim = terminalSettings.value.bg_image_dim;
+    configData.value.settings.terminal_bg_image_auto_fg = terminalSettings.value.bg_image_auto_fg;
+    configData.value.settings.output_highlight = terminalSettings.value.output_highlight;
+    configData.value.settings.minimize_to_tray = terminalSettings.value.minimize_to_tray;
+    // 存用户选择本身：跟随主题时留空，避免下次启动把主题主色误当成用户自定义
+    configData.value.settings.accent_color = userAccentColor.value;
+    // 弹窗内切换主题只改内存，统一在这里落盘，这样「取消」能完整撤回
+    configData.value.settings.theme_preset = themePresetId.value;
+    // 写盘失败（例如配置已加密且未解锁）不能静默吞掉，否则用户以为已保存
+    void invoke("save_hosts_config", { config: configData.value }).catch((e) => {
+      showAppToast(`偏好设置保存失败：${String(e ?? "未知错误")}`, "error");
+      console.warn("[settings] 保存配置失败:", e);
+    });
+  }
   if (shouldClose) {
     showTerminalSettingsModal.value = false;
   }
@@ -8607,7 +8683,9 @@ function closeSession(tab: SessionTab, force = false) {
   if (sessions.value.length === 0) {
     activeSessionId.value = "";
     clearSftpState();
-    if (monitorInterval) clearInterval(monitorInterval);
+    // 关闭最后一个标签时两个轮询都要停：只清 monitorInterval 会留下测速定时器
+    // 继续对已销毁的会话发起探测。
+    stopMonitoring();
     resetMonitorStats();
   } else if (wasActive) {
     const nextTab = sessions.value[sessions.value.length - 1];
@@ -14649,7 +14727,7 @@ onUnmounted(() => {
                 v-for="preset in THEME_PRESETS"
                 :key="preset.id"
                 :class="['theme-preset-btn', themePresetId === preset.id ? 'active' : '']"
-                @click="applyThemePreset(preset.id)"
+                @click="applyThemePreset(preset.id, false)"
               >
                 <span class="theme-preset-name">{{ preset.name }}</span>
                 <span class="theme-preset-swatches">
@@ -14847,7 +14925,7 @@ onUnmounted(() => {
                   { label: '平铺', value: 'tile' }
                 ]"
                 customClass="w-full"
-                @change="applyTerminalSettings(false)"
+                @change="applyTerminalSettings(false, false)"
               />
             </div>
           </div>
@@ -14863,7 +14941,7 @@ onUnmounted(() => {
                 step="0.05"
                 class="bg-image-dim-slider"
                 @input="updateTerminalBackgroundPreview"
-                @change="applyTerminalSettings(false)"
+                @change="applyTerminalSettings(false, false)"
               />
               <span class="bg-image-dim-value">{{ Math.round(terminalSettings.bg_image_dim * 100) }}%</span>
             </div>
@@ -14877,7 +14955,7 @@ onUnmounted(() => {
                   v-model="terminalSettings.bg_image_auto_fg"
                   type="checkbox"
                   class="md3-check-native"
-                  @change="updateTerminalBackgroundPreview(); applyTerminalSettings(false)"
+                  @change="updateTerminalBackgroundPreview(); applyTerminalSettings(false, false)"
                 />
                 <span>根据背景亮度自动调整文字颜色</span>
               </label>

@@ -1,9 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
+
+/// 配置文件存在但无法解析时置位。置位后禁止任何保存，否则一次空壳回写就会
+/// 把用户已有的主机列表彻底覆盖掉。
+static CONFIG_CORRUPT: AtomicBool = AtomicBool::new(false);
 
 /// 当前会话的主密码（仅在开启加密并解锁后存在，不落盘）
 static CONFIG_PASSWORD: Mutex<Option<String>> = Mutex::new(None);
@@ -411,12 +416,53 @@ pub fn load_hosts_config() -> Result<AppConfig, String> {
     } else {
         content
     };
-    let cfg: AppConfig = serde_json::from_slice(&plain).map_err(|e| format!("解析 JSON 格式错误: {}", e))?;
+    let cfg: AppConfig = match serde_json::from_slice(&plain) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            backup_corrupt_config(&p);
+            // 关键：置位后禁止保存，避免前端拿到空配置后一次回写把主机列表清空
+            CONFIG_CORRUPT.store(true, Ordering::SeqCst);
+            return Err(format!("CONFIG_CORRUPT: 解析 JSON 格式错误: {}", e));
+        }
+    };
+    CONFIG_CORRUPT.store(false, Ordering::SeqCst);
     Ok(cfg)
+}
+
+/// 把无法解析的配置原件另存一份，便于事后恢复。
+fn backup_corrupt_config(path: &Path) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+    let backup = path.with_file_name(format!("{}.corrupt-{}", file_name, ts));
+    let _ = fs::copy(path, backup);
+}
+
+/// 以空配置重建：把损坏的原文件改名留档，清除损坏标记，允许后续正常保存。
+#[tauri::command]
+pub fn reset_corrupt_config() -> Result<(), String> {
+    let p = get_config_path();
+    if p.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+        let backup = p.with_file_name(format!("{}.corrupt-{}", file_name, ts));
+        fs::rename(&p, &backup).map_err(|e| format!("备份损坏配置失败: {}", e))?;
+    }
+    CONFIG_CORRUPT.store(false, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn save_hosts_config(config: AppConfig) -> Result<(), String> {
+    if CONFIG_CORRUPT.load(Ordering::SeqCst) {
+        // 配置读取失败时前端持有的是空壳，此处写入会覆盖用户的真实数据
+        return Err("CONFIG_CORRUPT: 配置文件已损坏，已停止写入以保护原有数据".to_string());
+    }
     let p = get_config_path();
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;

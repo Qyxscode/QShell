@@ -23,7 +23,7 @@ pub mod generic_terminal;
 
 use ssh::{SshManager, start_ssh_session, write_ssh_session, resize_ssh_session, close_ssh_session, control_ssh_connect};
 use generic_terminal::{GenericStreamManager, start_telnet_session, start_serial_session, start_local_shell_session, write_generic_session, resize_generic_session, close_generic_session};
-use config::{load_hosts_config, save_hosts_config, is_config_encrypted, unlock_config, set_config_encryption};
+use config::{load_hosts_config, save_hosts_config, is_config_encrypted, unlock_config, set_config_encryption, reset_corrupt_config};
 use probe::{
     detect_wol_candidates, ping_once, probe_latency, probe_wol_ip, scan_ports, scan_subnet, scan_subnet_batch,
     tcp_ping_once, wake_on_lan,
@@ -613,6 +613,7 @@ pub fn run() {
             is_config_encrypted,
             unlock_config,
             set_config_encryption,
+            reset_corrupt_config,
             probe_latency,
             ping_once,
             tcp_ping_once,

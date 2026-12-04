@@ -70,6 +70,10 @@ pub fn decrypt(raw: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let salt = b64.decode(&envelope.salt).map_err(|e| format!("salt 解析失败: {}", e))?;
     let nonce_bytes = b64.decode(&envelope.nonce).map_err(|e| format!("nonce 解析失败: {}", e))?;
+    // AES-GCM 的 nonce 长度固定为 12 字节；长度不符时直接报错，不能让底层 panic。
+    if nonce_bytes.len() != 12 {
+        return Err("配置文件已损坏：nonce 长度异常".to_string());
+    }
     let data = b64.decode(&envelope.data).map_err(|e| format!("密文解析失败: {}", e))?;
 
     let key = derive_key(password, &salt, envelope.rounds);

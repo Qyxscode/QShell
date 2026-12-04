@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use crate::ssh::SshManager;
 
 #[derive(Debug, Clone, Default)]
@@ -29,6 +30,28 @@ struct SessionMetricCache {
 
 static SESSION_METRIC_CACHE: Mutex<Option<HashMap<String, SessionMetricCache>>> = Mutex::new(None);
 
+/// 每个会话最近一次「另建连接兜底」的时间。主会话采集失败时若不加限制，
+/// 3 秒一轮的监控会不断新建 SSH 连接，慢速或不可达主机上会堆起大量线程与 TCP 连接。
+static LAST_AUX_ATTEMPT: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 同一会话两次兜底建连之间的最小间隔
+const AUX_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// 兜底连接的读取总超时，防止远端命令挂住导致后台线程永不退出
+const AUX_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 判断当前是否允许为某个会话发起兜底建连；允许时同时记录本次时间。
+fn allow_aux_attempt(session_id: &str) -> bool {
+    let mut guard = LAST_AUX_ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match guard.get(session_id) {
+        Some(last) if now.duration_since(*last) < AUX_RETRY_INTERVAL => false,
+        _ => {
+            guard.insert(session_id.to_string(), now);
+            true
+        }
+    }
+}
+
 /// 会话关闭时清理该会话的监控缓存，否则每次重连都会在 HashMap 里泄漏一条记录。
 pub(crate) fn clear_session_caches(session_id: &str) {
     if let Ok(mut cache) = SESSION_NET_CACHE.lock() {
@@ -40,6 +63,9 @@ pub(crate) fn clear_session_caches(session_id: &str) {
         if let Some(map) = cache.as_mut() {
             map.remove(session_id);
         }
+    }
+    if let Ok(mut aux) = LAST_AUX_ATTEMPT.lock() {
+        aux.remove(session_id);
     }
 }
 
@@ -137,20 +163,24 @@ pub async fn fetch_system_metrics(
         // 如果主会话因 Shell 独占阻塞，回退另建一条连接兜底。
         // 必须走 open_session：跳板机模式下自己直连 params.host 会绕过跳板机，
         // 撞上本机网络里同名的内网地址就会采到别的设备（表现为监控数据对不上机器）。
-        if !executed || output.trim().is_empty() {
+        if (!executed || output.trim().is_empty()) && allow_aux_attempt(&sess_id_clone) {
             if let Ok(mut aux_sess) = crate::ssh::open_session(&params) {
                 if let Ok(mut ch) = aux_sess.channel_session() {
                     let _ = ch.setenv("LANG", "C");
                     if ch.exec(cmd).is_ok() {
                         let mut buf = [0u8; 4096];
+                        let aux_read_start = Instant::now();
                         loop {
+                            if aux_read_start.elapsed() > AUX_READ_TIMEOUT {
+                                break;
+                            }
                             match ch.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
                                     output.push_str(&String::from_utf8_lossy(&buf[..n]));
                                 }
                                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    std::thread::sleep(std::time::Duration::from_millis(10));
+                                    std::thread::sleep(Duration::from_millis(10));
                                     continue;
                                 }
                                 Err(_) => break,
