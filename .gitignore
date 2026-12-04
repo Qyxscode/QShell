@@ -65,6 +65,20 @@ HANDOFF-*.md
 qshell_config.json
 *.qshell-backup.json
 # QShell Lite：构建产物（build.ps1 从 lib/ 复制出来，不提交）
-QShell-Lite/Renci.SshNet.dll
+QShell-Lite/**/*.dll
 QShell-Lite/QShellLite.exe
 QShell-Lite/vt-spike/
+
+# 内部笔记与审查文档（本地保留，不进仓库）
+BUGS.md
+BUGS-STATUS-*.md
+CODE-REVIEW-*.md
+FEATURES-*.md
+ARCHITECTURE-*.md
+
+# 源码压缩包等临时归档
+*.zip
+
+# 本地运行杂物（不参与构建，不进仓库）
+QShell-WinUI3/Microsoft/
+QShell-WinUI3/test_susp.rs
