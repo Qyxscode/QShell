@@ -106,7 +106,7 @@ pub async fn fetch_system_metrics(
     tokio::task::spawn_blocking(move || {
         let handle = crate::sftp::ensure_sftp_handle(&monitor_slot, &params)?;
         let session_arc = handle.session.clone();
-        let cmd = "cat /etc/openwrt_release 2>/dev/null; grep '^cpu ' /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null || LANG=C free -m 2>/dev/null; df -m / 2>/dev/null | awk 'NR>1 {for(i=1;i<=NF;i++) if($i ~ /%$/) print $i}' || df -m 2>/dev/null; echo \"Cores: $(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null)\"; grep -m1 -E 'model name|Hardware|Processor' /proc/cpuinfo 2>/dev/null; echo \"FREQ: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null | awk '$1>100000 {s+=$1; n++} END {if(n>0) printf \"%d\", s/n/1000}')\"; echo \"MSR_RAW: $(rdmsr -a 0x198 2>/dev/null | awk 'NR==1{print $1}')\"; echo \"FREQ_MHZ: $(awk -F: '/cpu MHz/ && $2>100 {s+=$2; n++} END {if(n>0) printf \"%d\", s/n}' /proc/cpuinfo 2>/dev/null)\"; echo \"VIRT: $(systemd-detect-virt 2>/dev/null || (grep -qm1 hypervisor /proc/cpuinfo 2>/dev/null && echo kvm) || echo none)\"; echo \"DF: $(df -Pk / 2>/dev/null | awk 'NR==2 {print $2, $3, $4}')\"; ip route show default 2>/dev/null; cat /proc/net/dev 2>/dev/null";
+        let cmd = "cat /etc/openwrt_release 2>/dev/null; grep '^cpu ' /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null || LANG=C free -m 2>/dev/null; df -m / 2>/dev/null | awk 'NR>1 {for(i=1;i<=NF;i++) if($i ~ /%$/) print $i}' || df -m 2>/dev/null; echo \"Cores: $(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null)\"; grep -m1 -E 'model name|Hardware|Processor' /proc/cpuinfo 2>/dev/null; echo \"FREQ: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null | awk '$1>100000 {s+=$1; n++} END {if(n>0) printf \"%d\", s/n/1000}')\"; echo \"MSR_RAW: $(rdmsr -a 0x198 2>/dev/null | awk 'NR==1{print $1}')\"; echo \"FREQ_MHZ: $(awk -F: '/cpu MHz/ && $2>100 {s+=$2; n++} END {if(n>0) printf \"%d\", s/n}' /proc/cpuinfo 2>/dev/null)\"; echo \"VIRT: $(systemd-detect-virt 2>/dev/null || (grep -qm1 hypervisor /proc/cpuinfo 2>/dev/null && echo kvm) || echo none)\"; echo \"DF: $(df -Pk / 2>/dev/null | awk 'NR==2 {print $2, $3, $4}')\"; ip route show default 2>/dev/null; cat /proc/net/dev 2>/dev/null; echo __QSHELL_METRICS_END__";
         
         let mut output = String::new();
         let start_time = std::time::Instant::now();
@@ -138,14 +138,25 @@ pub async fn fetch_system_metrics(
             }
             let mut buf = [0u8; 4096];
             let read_start = std::time::Instant::now();
+            let mut last_data = std::time::Instant::now();
             loop {
                 match ch.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         output.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        last_data = std::time::Instant::now();
+                        // 收到结束标记说明整条命令输出完整，立即收工
+                        if output.contains("__QSHELL_METRICS_END__") {
+                            break;
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if read_start.elapsed() > std::time::Duration::from_millis(600) {
+                        // 总超时放到 2 秒（慢机器/高延迟时 600ms 会把输出截断，
+                        // 网卡、内存、磁盘分段一起丢，界面显示 --/--）；
+                        // 只要还在持续出数据就不算超时。
+                        if read_start.elapsed() > std::time::Duration::from_millis(2000)
+                            || last_data.elapsed() > std::time::Duration::from_millis(1200)
+                        {
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -178,6 +189,9 @@ pub async fn fetch_system_metrics(
                                 Ok(0) => break,
                                 Ok(n) => {
                                     output.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                    if output.contains("__QSHELL_METRICS_END__") {
+                                        break;
+                                    }
                                 }
                                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                     std::thread::sleep(Duration::from_millis(10));

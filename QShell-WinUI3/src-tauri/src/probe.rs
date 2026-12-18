@@ -1,6 +1,132 @@
 use std::net::{TcpStream, ToSocketAddrs};
+use std::io::Read;
 use std::time::{Duration, Instant};
 use regex::Regex;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use parking_lot::Mutex;
+
+use crate::ssh::{ProxyConfig, SshConnectParams};
+
+/// 跳板机探测复用的 SSH 会话缓存（按 host:port:user 区分）。
+static JUMP_SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Mutex<ssh2::Session>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn jump_key(proxy: &ProxyConfig) -> String {
+    format!(
+        "{}:{}:{}",
+        proxy.host.trim(),
+        proxy.port,
+        proxy.username.trim()
+    )
+}
+
+/// 取得（或建立）到跳板机的常驻会话，供反复探测目标延迟使用。
+fn open_jump_for_probe(proxy: &ProxyConfig) -> Result<Arc<Mutex<ssh2::Session>>, String> {
+    let key = jump_key(proxy);
+    if let Some(existing) = JUMP_SESSIONS.lock().get(&key).cloned() {
+        return Ok(existing);
+    }
+
+    let params = SshConnectParams {
+        session_id: String::new(),
+        host: proxy.host.trim().to_string(),
+        port: proxy.port,
+        username: proxy.username.clone(),
+        password: proxy.password.clone(),
+        private_key: proxy.private_key.clone(),
+        passphrase: proxy.passphrase.clone(),
+        cols: 80,
+        rows: 24,
+        use_agent: proxy.use_agent,
+        term_type: None,
+        hosts: None,
+        proxy: None,
+    };
+    let sess = crate::ssh::open_direct_session(&params, Duration::from_secs(5))?;
+    let arc = Arc::new(Mutex::new(sess));
+    JUMP_SESSIONS.lock().insert(key, arc.clone());
+    Ok(arc)
+}
+
+fn drop_jump_session(proxy: &ProxyConfig) {
+    JUMP_SESSIONS.lock().remove(&jump_key(proxy));
+}
+
+/// 在跳板机上执行 ping，返回原始输出。
+fn exec_ping_on_jump(
+    sess: &Arc<Mutex<ssh2::Session>>,
+    target: &str,
+) -> Result<String, String> {
+    // 目标地址只做单引号转义，防止被当作 shell 参数拆开
+    let escaped = target.replace('\'', "'\\''");
+    let cmd = format!(
+        "ping -c 1 -W 2 '{}' 2>/dev/null || ping -n 1 -w 2000 '{}' 2>/dev/null",
+        escaped, escaped
+    );
+    let s = sess.lock();
+    let mut ch = s
+        .channel_session()
+        .map_err(|e| format!("跳板机通道失败: {e}"))?;
+    ch.exec(&cmd)
+        .map_err(|e| format!("跳板机执行 ping 失败: {e}"))?;
+    let mut out = String::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match ch.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+    let _ = ch.wait_close();
+    Ok(out)
+}
+
+/// 从跳板机到目标的延迟探测：在跳板机上 ping 目标主机，
+/// 得到的是「跳板机 → 目标」的 RTT，而不是本机到目标的 RTT。
+#[tauri::command]
+pub async fn probe_latency_via_proxy(
+    host: String,
+    proxy: ProxyConfig,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let target = host.trim().to_string();
+        if target.is_empty() {
+            return Ok("地址为空".to_string());
+        }
+
+        let run = || -> Result<String, String> {
+            let sess = open_jump_for_probe(&proxy)?;
+            exec_ping_on_jump(&sess, &target)
+        };
+        // 复用的会话可能已被对端回收，失败时丢弃缓存重建一次
+        let out = match run() {
+            Ok(o) => o,
+            Err(_) => {
+                drop_jump_session(&proxy);
+                run()?
+            }
+        };
+
+        let re = Regex::new(r"(?i)(?:时间|time)[=<\s]*([0-9]+(?:\.[0-9]+)?)\s*ms").ok();
+        if let Some(r) = re {
+            if let Some(caps) = r.captures(&out) {
+                if let Some(m) = caps.get(1) {
+                    if let Ok(val) = m.as_str().parse::<f64>() {
+                        return Ok(format!("ICMP {:.1} ms", val));
+                    }
+                }
+            }
+        }
+        if out.contains("<1ms") || out.contains("< 1ms") {
+            return Ok("ICMP <1 ms".to_string());
+        }
+        Ok("ICMP 超时".to_string())
+    })
+    .await
+    .map_err(|e| format!("测速执行错误: {}", e))?
+}
 
 #[tauri::command]
 pub async fn probe_latency(host: String, port: u16, mode: String) -> Result<String, String> {

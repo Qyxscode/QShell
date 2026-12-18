@@ -7809,6 +7809,31 @@ async function openSession(h: HostItem, restore?: { buffer?: string; sftpPath?: 
   activeSessionId.value = sid;
   clearSftpState();
   resetNetworkHistory();
+  // 新会话打开后、连上之前，监控面板不能继续显示上一个会话的数值。
+  // 先切到该会话自己的缓存（若有），否则清成空状态，等真实数据回来再填。
+  {
+    const cached = sessionMonitorStats.get(sid);
+    monitorStats.value = cached
+      ? { ...cached, latency: 0 }
+      : {
+          cpu: 0,
+          mem: 0,
+          disk: 0,
+          net_up: "0 KB/s",
+          net_down: "0 KB/s",
+          net_if: "",
+          net_if_options: [],
+          latency: 0,
+          cpu_model: "",
+          cpu_cores: 0,
+          cpu_freq_mhz: 0,
+          is_vm: false,
+          mem_total_bytes: 0,
+          mem_used_bytes: 0,
+          disk_total_bytes: 0,
+          disk_used_bytes: 0,
+        };
+  }
   await nextTick();
 
   const mountEl = document.getElementById(`term-${sid}`);
@@ -8449,12 +8474,30 @@ async function probeSessionLatency(sid: string) {
   if (!currentTab?.alive || !currentTab?.host?.host) return;
   // 多地址主机必须探测实际使用的那一条，否则备用地址建连后测得的是主地址。
   const targetHost = (currentTab.usedAddress || currentTab.host.host).trim();
+  const host = currentTab.host;
+  const hasProxy = !!host.proxy_host?.trim();
   try {
-    const latRes = await invoke<string>("probe_latency", {
-      host: targetHost,
-      port: currentTab.host.port || 22,
-      mode: "icmp",
-    });
+    const latRes = await invoke<string>(
+      hasProxy ? "probe_latency_via_proxy" : "probe_latency",
+      hasProxy
+        ? {
+            host: targetHost,
+            proxy: {
+              host: host.proxy_host!.trim(),
+              port: host.proxy_port || 22,
+              username: host.proxy_user || "root",
+              password: host.proxy_pwd || null,
+              private_key: host.proxy_key || null,
+              passphrase: host.proxy_passphrase || null,
+              use_agent: false,
+            },
+          }
+        : {
+            host: targetHost,
+            port: host.port || 22,
+            mode: "icmp",
+          },
+    );
     const m = latRes.match(/([0-9]+(?:\.[0-9]+)?)\s*ms/);
     let probedVal = 0;
     if (m) {

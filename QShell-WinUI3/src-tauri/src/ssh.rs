@@ -283,7 +283,7 @@ fn authenticate(
     Ok(())
 }
 
-fn open_direct_session(
+pub(crate) fn open_direct_session(
     params: &SshConnectParams,
     timeout: std::time::Duration,
 ) -> Result<ssh2::Session, String> {

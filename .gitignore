@@ -82,3 +82,5 @@ ARCHITECTURE-*.md
 # 本地运行杂物（不参与构建，不进仓库）
 QShell-WinUI3/Microsoft/
 QShell-WinUI3/test_susp.rs
+# 交接文档（本地使用，不进仓库）
+QShell-交接-*.md
