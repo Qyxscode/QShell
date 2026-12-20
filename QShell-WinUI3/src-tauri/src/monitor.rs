@@ -67,6 +67,7 @@ pub(crate) fn clear_session_caches(session_id: &str) {
     if let Ok(mut aux) = LAST_AUX_ATTEMPT.lock() {
         aux.remove(session_id);
     }
+    crate::mcp::clear_output(session_id);
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

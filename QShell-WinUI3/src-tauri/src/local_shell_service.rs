@@ -121,6 +121,7 @@ fn spawn_local_reader_thread(    app: AppHandle,
                     let text = decoder.decode(&buf[..n]);
                     if !text.is_empty() {
                         crate::session_log::log_chunk(&sid, &text);
+                        crate::mcp::push_output(&sid, &text);
                         let _ = app.emit(&format!("ssh-data-{}", sid), text);
                     }
                 }

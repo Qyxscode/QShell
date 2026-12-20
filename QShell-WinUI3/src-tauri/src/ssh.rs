@@ -731,6 +731,7 @@ pub async fn start_ssh_session(
                         {
                             let event_name = format!("ssh-data-{}", sid);
                             crate::session_log::log_chunk(&sid, &pending);
+                            crate::mcp::push_output(&sid, &pending);
                             let _ = app_handle.emit(&event_name, pending.clone());
                             pending.clear();
                             last_emit = std::time::Instant::now();
@@ -742,6 +743,7 @@ pub async fn start_ssh_session(
                         {
                             let event_name = format!("ssh-data-{}", sid);
                             crate::session_log::log_chunk(&sid, &pending);
+                            crate::mcp::push_output(&sid, &pending);
                             let _ = app_handle.emit(&event_name, pending.clone());
                             pending.clear();
                             last_emit = std::time::Instant::now();
@@ -771,6 +773,7 @@ pub async fn start_ssh_session(
             }
             if !pending.is_empty() {
                 crate::session_log::log_chunk(&sid, &pending);
+                crate::mcp::push_output(&sid, &pending);
                 let _ = app_handle.emit(&format!("ssh-data-{}", sid), pending);
             }
             // 关闭通道（非阻塞下可能失败，忽略即可）

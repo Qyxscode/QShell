@@ -216,6 +216,15 @@ pub struct AppSettings {
     /// 断线自动重连开关
     #[serde(default)]
     pub auto_reconnect: Option<bool>,
+    /// MCP 接口开关（允许外部 Agent 通过 --mcp 操作终端会话）
+    #[serde(default)]
+    pub mcp_enabled: Option<bool>,
+    /// MCP 只读模式
+    #[serde(default)]
+    pub mcp_read_only: Option<bool>,
+    /// MCP 调试日志
+    #[serde(default)]
+    pub mcp_log_calls: Option<bool>,
     /// 启动时是否恢复上次会话
     #[serde(default)]
     pub session_restore_enabled: Option<bool>,

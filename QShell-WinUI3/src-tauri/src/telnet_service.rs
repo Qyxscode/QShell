@@ -129,6 +129,7 @@ fn spawn_telnet_reader_thread(
                         let text = decoder.decode(&clean_bytes);
                         if !text.is_empty() {
                             crate::session_log::log_chunk(&sid, &text);
+                        crate::mcp::push_output(&sid, &text);
                         let _ = app.emit(&format!("ssh-data-{}", sid), text);
                         }
                     }

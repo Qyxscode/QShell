@@ -20,6 +20,7 @@ mod ftp;
 mod trace_route;
 mod net_tools;
 pub mod generic_terminal;
+mod mcp;
 
 use ssh::{SshManager, start_ssh_session, write_ssh_session, resize_ssh_session, close_ssh_session, control_ssh_connect};
 use generic_terminal::{GenericStreamManager, start_telnet_session, start_serial_session, start_local_shell_session, write_generic_session, resize_generic_session, close_generic_session};
@@ -48,6 +49,7 @@ use session_state::{save_session_state, load_session_state, clear_session_state}
 use ftp::{FtpManager, ftp_connect, ftp_list, ftp_download, ftp_close, ftp_upload, ftp_remove, ftp_rename, ftp_mkdir};
 use trace_route::start_trace_route;
 use net_tools::{dns_lookup, whois_lookup};
+use mcp::{configure_mcp, set_pane_state};
 use backup::{
     export_local_backup, import_local_backup, test_webdav_connection,
     webdav_upload_backup, webdav_download_backup
@@ -540,6 +542,13 @@ pub fn run() {
         }
         return;
     }
+    // `--mcp`：MCP over stdio 桥接进程，不启动 GUI、不走单实例检查。
+    if args.get(1).map(|v| v == "--mcp").unwrap_or(false) {
+        if let Err(e) = mcp::run_stdio_bridge() {
+            eprintln!("MCP 桥接退出: {e}");
+        }
+        return;
+    }
 
     install_crash_logging();
     install_native_crash_handler();
@@ -686,7 +695,9 @@ pub fn run() {
             import_local_backup,
             test_webdav_connection,
             webdav_upload_backup,
-            webdav_download_backup
+            webdav_download_backup,
+            configure_mcp,
+            set_pane_state
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

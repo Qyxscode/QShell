@@ -2330,6 +2330,33 @@ const sessions = ref<SessionTab[]>([]);
 const activeSessionId = ref<string>("");
 const activeSession = computed(() => sessions.value.find(s => s.id === activeSessionId.value));
 
+// --- 分屏状态同步给后端 MCP：list_sessions 的 pane 字段与 p1~p4 会话别名依赖它 ---
+let paneSyncTimer = 0;
+function syncPaneStateToBackend() {
+  if (!isTauri) return;
+  const active = activeSessionId.value || "";
+  const panes: Record<string, string> = {};
+  if (paneLayout.value === 1) {
+    if (active) panes.p1 = active;
+  } else {
+    for (const key of paneKeys.value) panes[key] = paneSessions.value[key] || "";
+  }
+  void invoke("set_pane_state", {
+    layout: paneLayout.value,
+    active,
+    panes,
+  }).catch(() => {});
+}
+watch(
+  [paneLayout, paneSessions, activeSessionId, () => sessions.value.map(s => s.id).join(",")],
+  () => {
+    // 同一轮内的多次变化合并成一次同步
+    if (paneSyncTimer) window.clearTimeout(paneSyncTimer);
+    paneSyncTimer = window.setTimeout(syncPaneStateToBackend, 0);
+  },
+  { deep: true, immediate: true }
+);
+
 // --- 主机唯一标识 ---
 let hostUidSeed = 0;
 
@@ -4662,6 +4689,57 @@ async function restoreSessionSnapshot() {
 }
 // --- 终端会话日志录制 ---
 const sessionLogEnabled = ref(false);
+
+// --- MCP 接口（供外部 Agent 操作终端会话）---
+const mcpEnabled = ref(false);
+const mcpReadOnly = ref(false);
+const mcpLogCalls = ref(false);
+
+async function applyMcpSettings() {
+  if (!isTauri) return;
+  try {
+    await invoke("configure_mcp", {
+      enabled: mcpEnabled.value,
+      read_only: mcpReadOnly.value,
+      log_calls: mcpLogCalls.value,
+    });
+  } catch (error) {
+    console.warn("[mcp] 应用 MCP 设置失败:", error);
+  }
+}
+
+async function updateMcpEnabled(enabled: boolean) {
+  const previous = mcpEnabled.value;
+  mcpEnabled.value = enabled;
+  try {
+    await applyMcpSettings();
+    if (configData.value.settings) {
+      configData.value.settings.mcp_enabled = enabled;
+      try {
+        await invoke("save_hosts_config", { config: configData.value });
+      } catch (error) {
+        console.warn("[mcp] 保存 MCP 开关失败:", error);
+      }
+    }
+  } catch (error) {
+    mcpEnabled.value = previous;
+    console.warn("[mcp] 修改 MCP 开关失败:", error);
+  }
+}
+
+async function updateMcpOption(key: "read_only" | "log_calls", value: boolean) {
+  if (key === "read_only") mcpReadOnly.value = value;
+  else mcpLogCalls.value = value;
+  await applyMcpSettings();
+  if (configData.value.settings) {
+    configData.value.settings[`mcp_${key}`] = value;
+    try {
+      await invoke("save_hosts_config", { config: configData.value });
+    } catch (error) {
+      console.warn("[mcp] 保存 MCP 选项失败:", error);
+    }
+  }
+}
 
 async function updateSessionLogging(enabled: boolean) {
   const previous = sessionLogEnabled.value;
@@ -7313,6 +7391,10 @@ async function loadConfig() {
       }
       if (cfg.settings.auto_reconnect !== undefined) autoReconnectEnabled.value = !!cfg.settings.auto_reconnect;
       if (cfg.settings.session_restore_enabled !== undefined) sessionRestoreEnabled.value = !!cfg.settings.session_restore_enabled;
+      if (cfg.settings.mcp_enabled !== undefined) mcpEnabled.value = !!cfg.settings.mcp_enabled;
+      if (cfg.settings.mcp_read_only !== undefined) mcpReadOnly.value = !!cfg.settings.mcp_read_only;
+      if (cfg.settings.mcp_log_calls !== undefined) mcpLogCalls.value = !!cfg.settings.mcp_log_calls;
+      void applyMcpSettings();
       applyAccentColor(terminalSettings.value.accent_color);
       if (cfg.settings.terminal_bg_image_fit) {
         terminalSettings.value.bg_image_fit = cfg.settings.terminal_bg_image_fit;
@@ -11118,6 +11200,8 @@ onMounted(async () => {
     evaluateHostAlerts();
   }, 60000);
   await refreshConfigEncryptionState();
+  // 启动后主动把初始分屏状态同步给后端 MCP（watch 的首次触发在挂载前，不能依赖它）
+  syncPaneStateToBackend();
   let launchedByAutostart = false;
   if (isTauri) {
     try {
@@ -15149,6 +15233,44 @@ onUnmounted(() => {
                   @change="updateSessionLogging(($event.target as HTMLInputElement).checked)"
                 />
                 <span>记录终端输出到 %APPDATA%\QShell\logs</span>
+              </label>
+            </div>
+          </div>
+          <!-- 16. MCP 接口 -->
+          <div class="settings-form-row">
+            <label class="settings-form-label">MCP 接口:</label>
+            <div class="settings-form-field flex-row-gap">
+              <label class="md3-checkbox-label">
+                <input
+                  type="checkbox"
+                  :checked="mcpEnabled"
+                  class="md3-check-native"
+                  @change="updateMcpEnabled(($event.target as HTMLInputElement).checked)"
+                />
+                <span>允许外部 Agent 通过 MCP 操作当前终端会话</span>
+              </label>
+            </div>
+          </div>
+          <div v-if="mcpEnabled" class="settings-form-row">
+            <label class="settings-form-label">MCP 选项:</label>
+            <div class="settings-form-field flex-row-gap">
+              <label class="md3-checkbox-label" title="只读模式下外部 Agent 不能向会话写入内容">
+                <input
+                  type="checkbox"
+                  :checked="mcpReadOnly"
+                  class="md3-check-native"
+                  @change="updateMcpOption('read_only', ($event.target as HTMLInputElement).checked)"
+                />
+                <span>只读模式</span>
+              </label>
+              <label class="md3-checkbox-label" title="把每次 MCP 调用记录到 %APPDATA%\QShell\mcp.log">
+                <input
+                  type="checkbox"
+                  :checked="mcpLogCalls"
+                  class="md3-check-native"
+                  @change="updateMcpOption('log_calls', ($event.target as HTMLInputElement).checked)"
+                />
+                <span>记录调试日志</span>
               </label>
             </div>
           </div>
