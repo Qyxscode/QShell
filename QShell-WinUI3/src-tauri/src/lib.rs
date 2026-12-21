@@ -49,7 +49,7 @@ use session_state::{save_session_state, load_session_state, clear_session_state}
 use ftp::{FtpManager, ftp_connect, ftp_list, ftp_download, ftp_close, ftp_upload, ftp_remove, ftp_rename, ftp_mkdir};
 use trace_route::start_trace_route;
 use net_tools::{dns_lookup, whois_lookup};
-use mcp::{configure_mcp, set_pane_state};
+use mcp::{configure_mcp, set_pane_state, mcp_report_open_result};
 use backup::{
     export_local_backup, import_local_backup, test_webdav_connection,
     webdav_upload_backup, webdav_download_backup
@@ -697,7 +697,8 @@ pub fn run() {
             webdav_upload_backup,
             webdav_download_backup,
             configure_mcp,
-            set_pane_state
+            set_pane_state,
+            mcp_report_open_result
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

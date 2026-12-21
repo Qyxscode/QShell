@@ -2191,6 +2191,11 @@ html.window-resizing .workspace-layout {
   pointer-events: none;
 }
 
+.terminal-agent-busy-badge {
+  border-color: var(--accent-color, #A8C7FA);
+  color: var(--accent-color, #A8C7FA);
+}
+
 [data-theme="light"] .terminal-viewport {
   background-color: transparent !important;
   border: none !important;

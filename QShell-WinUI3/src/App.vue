@@ -1927,6 +1927,9 @@ interface SessionTab {
   is_locked?: boolean;
   latency?: number;
   read_only?: boolean;
+  /** Agent 正在操作该会话时，前端临时锁定用户输入（由 mcp-session-activity 事件维护） */
+  mcp_busy?: boolean;
+  mcp_busy_ids?: string[];
   net_if?: string;
   runtimePassword?: string;
   reconnectTimer?: number | null;
@@ -2330,6 +2333,11 @@ const sessions = ref<SessionTab[]>([]);
 const activeSessionId = ref<string>("");
 const activeSession = computed(() => sessions.value.find(s => s.id === activeSessionId.value));
 
+/** 会话是否对用户输入锁定：用户的只读开关，或 Agent 正在操作时的临时只读。 */
+function isTabInputLocked(tab: { read_only?: boolean; mcp_busy?: boolean } | null | undefined): boolean {
+  return !!(tab && (tab.read_only || tab.mcp_busy));
+}
+
 // --- 分屏状态同步给后端 MCP：list_sessions 的 pane 字段与 p1~p4 会话别名依赖它 ---
 let paneSyncTimer = 0;
 function syncPaneStateToBackend() {
@@ -2356,6 +2364,18 @@ watch(
   },
   { deep: true, immediate: true }
 );
+
+// --- MCP 控制：后端新增主机后刷新列表；响应后端派发的新建 / 关闭会话事件 ---
+async function reloadHostsFromBackend() {
+  try {
+    const cfg = await invoke<AppConfig>("load_hosts_config");
+    configData.value.devices = cfg.devices || [];
+    configData.value.managed_hosts = cfg.managed_hosts || [];
+    configData.value.memos = cfg.memos || configData.value.memos;
+  } catch (error) {
+    console.warn("[mcp] 刷新主机列表失败:", error);
+  }
+}
 
 // --- 主机唯一标识 ---
 let hostUidSeed = 0;
@@ -4444,9 +4464,9 @@ async function doSendBroadcast(cmd: string, targets: string[]) {
         failed.push(`${tab?.name || sid}（已断开）`);
         continue;
       }
-      if (tab.read_only) {
+      if (isTabInputLocked(tab)) {
         results[sid] = "fail";
-        failed.push(`${tab.name}（只读）`);
+        failed.push(`${tab.name}（${tab.mcp_busy && !tab.read_only ? "Agent 操作中" : "只读"}）`);
         continue;
       }
       try {
@@ -8019,7 +8039,7 @@ async function openSession(h: HostItem, restore?: { buffer?: string; sftpPath?: 
       return false;
     }
     const key = String(e.key || "").toLowerCase();
-    if (newTab.read_only) {
+    if (isTabInputLocked(newTab)) {
       // 只读模式只允许复制/选择，不允许粘贴或发送输入
       if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && key === "insert")) {
         e.preventDefault();
@@ -8105,7 +8125,12 @@ async function openSession(h: HostItem, restore?: { buffer?: string; sftpPath?: 
     // 终端输入监听：1:1 对标 ssh8.py send_to_ssh
     // 正常连接时转发到 SSH；断开状态下按回车触发 reconnectSession 重连
     term.onData((data) => {
-      if (newTab.read_only) return;
+      if (isTabInputLocked(newTab)) {
+        if (newTab.mcp_busy && !newTab.read_only) {
+          showAppToast("Agent 正在操作此会话，输入已临时锁定，请稍候");
+        }
+        return;
+      }
       // 跟踪输入行：记录命令历史 + 识别用户主动 exit/logout（仅 SSH 需要）
       // 但必须先剥掉控制序列：Ctrl+←/Ctrl+→ 发的是 \x1b[1;5D 这类 CSI，
       // 直接按字符累加会把 "[1;5D" 当输入塞进 inputLine（历史被污染、长按还会无限增长）。
@@ -8943,7 +8968,7 @@ function recordCommand(cmd: string) {
 
 function sendHistoryCommand(cmd: string) {
   const tab = activeSession.value;
-  if (!tab?.alive || tab.read_only) return;
+  if (!tab?.alive || isTabInputLocked(tab)) return;
   // 通过快捷面板/历史面板执行的命令也要计入历史
   recordCommand(cmd);
   const payload = cmd + "\r";
@@ -10526,9 +10551,14 @@ async function sftpDeleteItemsConfirmed(targets: SftpFileItem[]) {
 function sendMemoCommand(cmd: string) {
   const cur = sessions.value.find(s => s.id === activeSessionId.value);
   if (cur && cur.alive) {
-    // 只读模式禁止向远端写入任何内容，与粘贴/键盘输入保持一致
-    if (cur.read_only) {
-      showAppToast("当前会话处于只读模式，无法发送命令", "error");
+    // 只读模式 / Agent 操作中禁止向远端写入任何内容，与粘贴/键盘输入保持一致
+    if (isTabInputLocked(cur)) {
+      showAppToast(
+        cur.mcp_busy && !cur.read_only
+          ? "Agent 正在操作此会话，输入已临时锁定，请稍候"
+          : "当前会话处于只读模式，无法发送命令",
+        "error",
+      );
       return;
     }
     // 和「只填充」走同一条写入通道，Telnet / 串口 / 本地终端也要能执行
@@ -10553,9 +10583,14 @@ function fillMemoCommandToTerminal(cmd: string) {
     showAppToast("当前没有在线会话，无法填入命令", "error");
     return;
   }
-  // 只读模式禁止向远端写入任何内容，与粘贴/键盘输入保持一致。
-  if (cur.read_only) {
-    showAppToast("当前会话处于只读模式，无法写入命令", "error");
+  // 只读模式 / Agent 操作中禁止向远端写入任何内容，与粘贴/键盘输入保持一致。
+  if (isTabInputLocked(cur)) {
+    showAppToast(
+      cur.mcp_busy && !cur.read_only
+        ? "Agent 正在操作此会话，输入已临时锁定，请稍候"
+        : "当前会话处于只读模式，无法写入命令",
+      "error",
+    );
     return;
   }
   // 只填充不执行：换行会被远端 shell 立即执行，
@@ -10695,7 +10730,10 @@ async function writeClipboardText(text: string): Promise<void> {
 
 async function pasteIntoActiveTerminal() {
   const cur = sessions.value.find(s => s.id === activeSessionId.value);
-  if (!cur || !cur.alive || cur.read_only) {
+  if (!cur || !cur.alive || isTabInputLocked(cur)) {
+    if (cur?.mcp_busy && !cur.read_only) {
+      showAppToast("Agent 正在操作此会话，输入已临时锁定，请稍候");
+    }
     closeContextMenu();
     // 早退也要把焦点还给终端，否则用户会以为"键盘失灵"。
     cur?.termInstance?.focus();
@@ -11118,6 +11156,10 @@ async function confirmImportSelected() {
 let unlistenTransfer: UnlistenFn | null = null;
 let unlistenConnectAttempt: UnlistenFn | null = null;
 let unlistenCloseRequested: UnlistenFn | null = null;
+let unlistenMcpHostsChanged: UnlistenFn | null = null;
+let unlistenMcpOpenSession: UnlistenFn | null = null;
+let unlistenMcpCloseSession: UnlistenFn | null = null;
+let unlistenMcpSessionActivity: UnlistenFn | null = null;
 let windowResizeEndTimer: number | null = null;
 let resizeThrottleTimer: number | null = null;
 
@@ -11188,6 +11230,81 @@ onMounted(async () => {
   // 拖拽中窗口失焦（Alt+Tab）会丢失 pointerup，必须主动清理拖拽状态，
   // 否则 pointerDrag 与 body 的 user-select:none 会一直残留。
   window.addEventListener("blur", onPointerDragCancel);
+
+  // MCP 发来的操作：新建/关闭会话、刷新主机列表。
+  // 监听先于 loadConfig 注册，避免 MCP 服务刚启动的瞬间收不到事件。
+  if (isTauri) {
+    unlistenMcpHostsChanged = await listen("mcp-hosts-changed", () => {
+      void reloadHostsFromBackend();
+    });
+    unlistenMcpOpenSession = await listen<{ request_id: string; host: HostItem; pane?: string | null }>(
+      "mcp-open-session",
+      async (event) => {
+        const req = event.payload;
+        const requestId = req?.request_id || "";
+        let targetPane = "";
+        try {
+          if (!req?.host) throw new Error("缺少主机信息");
+          if (req.pane && /^p[1-4]$/.test(req.pane)) {
+            const idx = Number(req.pane.slice(1)) as 1 | 2 | 3 | 4;
+            if (paneLayout.value < idx) {
+              setPaneLayout(idx);
+              await nextTick();
+            }
+            targetPane = req.pane;
+          }
+          const beforeIds = new Set(sessions.value.map((s) => s.id));
+          pendingPaneTarget.value = targetPane;
+          await openSession(req.host);
+          if (pendingPaneTarget.value === targetPane) pendingPaneTarget.value = "";
+          const created = sessions.value.find((s) => !beforeIds.has(s.id));
+          const error = created && created.alive ? null : "连接失败（详情见 QShell 终端输出）";
+          await invoke("mcp_report_open_result", {
+            requestId,
+            sessionId: created?.id || "",
+            error,
+          }).catch(() => {});
+        } catch (e: any) {
+          pendingPaneTarget.value = "";
+          await invoke("mcp_report_open_result", {
+            requestId,
+            sessionId: "",
+            error: String(e?.message || e || "创建会话失败"),
+          }).catch(() => {});
+        }
+      },
+    );
+    unlistenMcpCloseSession = await listen<{ session_id: string }>("mcp-close-session", (event) => {
+      const sid = event.payload?.session_id;
+      if (!sid) return;
+      const tab = sessions.value.find((s) => s.id === sid);
+      if (tab) closeSession(tab, true);
+    });
+    unlistenMcpSessionActivity = await listen<{ session_id: string; op_id: string; active: boolean; ttl_ms?: number }>(
+      "mcp-session-activity",
+      (event) => {
+        const p = event.payload;
+        if (!p?.session_id || !p.op_id) return;
+        const tab = sessions.value.find((s) => s.id === p.session_id);
+        if (!tab) return;
+        const ids = new Set(tab.mcp_busy_ids || []);
+        if (p.active) ids.add(p.op_id);
+        else ids.delete(p.op_id);
+        tab.mcp_busy_ids = Array.from(ids);
+        tab.mcp_busy = ids.size > 0;
+        if (p.active && p.ttl_ms && p.ttl_ms > 0) {
+          window.setTimeout(() => {
+            const live = sessions.value.find((s) => s.id === p.session_id);
+            if (!live) return;
+            const next = new Set(live.mcp_busy_ids || []);
+            next.delete(p.op_id);
+            live.mcp_busy_ids = Array.from(next);
+            live.mcp_busy = next.size > 0;
+          }, p.ttl_ms);
+        }
+      },
+    );
+  }
 
   await loadConfig();
   void autoRenewExpiredHosts();
@@ -11405,6 +11522,10 @@ onUnmounted(() => {
   stopTrafficAuditScheduler();
   if (unlistenTransfer) unlistenTransfer();
   if (unlistenConnectAttempt) unlistenConnectAttempt();
+  if (unlistenMcpHostsChanged) unlistenMcpHostsChanged();
+  if (unlistenMcpOpenSession) unlistenMcpOpenSession();
+  if (unlistenMcpCloseSession) unlistenMcpCloseSession();
+  if (unlistenMcpSessionActivity) unlistenMcpSessionActivity();
   sessions.value.forEach(s => s.termInstance?.dispose());
   try {
     localStorage.setItem("qshell_window_state", JSON.stringify({
@@ -12634,7 +12755,10 @@ onUnmounted(() => {
           >
             <!-- 快速命令面板：底部手柄 + 向上展开的命令搜索 -->
           <div class="terminal-stage">
-        <div v-if="activeSession?.read_only" class="terminal-readonly-badge">只读模式</div>
+        <div
+          v-if="activeSession?.read_only || activeSession?.mcp_busy"
+          :class="['terminal-readonly-badge', { 'terminal-agent-busy-badge': activeSession?.mcp_busy }]"
+        >{{ activeSession?.mcp_busy ? 'Agent 操作中 · 输入临时锁定' : '只读模式' }}</div>
             <div v-if="terminalSearch.show" class="terminal-search-bar">
               <input
                 id="terminal-search-input"
