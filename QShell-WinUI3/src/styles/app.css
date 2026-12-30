@@ -8935,6 +8935,27 @@ body,
 .pane-status-overlay .pane-disconnect {
   pointer-events: auto;
 }
+
+/* 分屏时每个窗格自己的只读/Agent 操作徽标（跟在该窗格右上角状态条里，避免误认成全局） */
+.pane-agent-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border-capsule);
+  background: var(--bg-capsule);
+  color: var(--text-sub);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.pane-agent-badge.is-agent {
+  border-color: var(--accent-color, #A8C7FA);
+  color: var(--accent-color, #A8C7FA);
+}
 /* 分屏布局选择菜单 */
 .pane-menu-wrap {
   position: relative;

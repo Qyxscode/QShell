@@ -44,6 +44,8 @@ fn open_jump_for_probe(proxy: &ProxyConfig) -> Result<Arc<Mutex<ssh2::Session>>,
         proxy: None,
     };
     let sess = crate::ssh::open_direct_session(&params, Duration::from_secs(5))?;
+    // 探测专用会话用较短超时，避免 ping/转发卡住时把测速一直拖在“检测中”
+    let _ = sess.set_timeout(4500);
     let arc = Arc::new(Mutex::new(sess));
     JUMP_SESSIONS.lock().insert(key, arc.clone());
     Ok(arc)
@@ -61,8 +63,8 @@ fn exec_ping_on_jump(
     // 目标地址只做单引号转义，防止被当作 shell 参数拆开
     let escaped = target.replace('\'', "'\\''");
     let cmd = format!(
-        "ping -c 1 -W 2 '{}' 2>/dev/null || ping -n 1 -w 2000 '{}' 2>/dev/null",
-        escaped, escaped
+        "ping -c 1 -W 2 '{t}' 2>/dev/null || ping -6 -c 1 -W 2 '{t}' 2>/dev/null || ping6 -c 1 -W 2 '{t}' 2>/dev/null || ping -n 1 -w 2000 '{t}' 2>/dev/null",
+        t = escaped
     );
     let s = sess.lock();
     let mut ch = s
@@ -83,11 +85,46 @@ fn exec_ping_on_jump(
     Ok(out)
 }
 
-/// 从跳板机到目标的延迟探测：在跳板机上 ping 目标主机，
-/// 得到的是「跳板机 → 目标」的 RTT，而不是本机到目标的 RTT。
+/// 解析跳板机上 ping 输出的毫秒值；解析不到（超时/无回显）返回 None。
+fn parse_jump_ping_ms(out: &str) -> Option<String> {
+    let re = Regex::new(r"(?i)(?:时间|time)[=<\s]*([0-9]+(?:\.[0-9]+)?)\s*ms").ok()?;
+    if let Some(caps) = re.captures(out) {
+        if let Some(m) = caps.get(1) {
+            if let Ok(val) = m.as_str().parse::<f64>() {
+                return Some(format!("ICMP {:.1} ms", val));
+            }
+        }
+    }
+    if out.contains("<1ms") || out.contains("< 1ms") {
+        return Some("ICMP <1 ms".to_string());
+    }
+    None
+}
+
+/// 通过跳板机已建立的 SSH 会话，测量「跳板机 → 目标:端口」的 TCP 建连耗时。
+/// 适用于目标禁 ICMP、或纯 IPv6 公网回环（hairpin）导致跳板机 ping 不通但 SSH 端口可达的情况。
+fn tcp_probe_via_jump(
+    sess: &Arc<Mutex<ssh2::Session>>,
+    target: &str,
+    port: u16,
+) -> Result<f64, String> {
+    let s = sess.lock();
+    let start = Instant::now();
+    let ch = s
+        .channel_direct_tcpip(target, port, None)
+        .map_err(|e| format!("跳板机 TCP 探测失败: {e}"))?;
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    drop(ch);
+    Ok(ms)
+}
+
+/// 从跳板机到目标的延迟探测：优先在跳板机上 ping 目标主机（得到「跳板机 → 目标」的 ICMP RTT）；
+/// 若 ICMP 不通（目标禁 ping / 纯 IPv6 公网回环等），退化为测跳板机到目标端口的 TCP 建连耗时，
+/// 保证只要会话能连上就能给出一个延迟数值，而不是一直停在“检测中”。
 #[tauri::command]
 pub async fn probe_latency_via_proxy(
     host: String,
+    port: Option<u16>,
     proxy: ProxyConfig,
 ) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
@@ -95,10 +132,17 @@ pub async fn probe_latency_via_proxy(
         if target.is_empty() {
             return Ok("地址为空".to_string());
         }
+        let target_port = port.unwrap_or(22);
 
         let run = || -> Result<String, String> {
             let sess = open_jump_for_probe(&proxy)?;
-            exec_ping_on_jump(&sess, &target)
+            if let Ok(out) = exec_ping_on_jump(&sess, &target) {
+                if let Some(text) = parse_jump_ping_ms(&out) {
+                    return Ok(text);
+                }
+            }
+            let ms = tcp_probe_via_jump(&sess, &target, target_port)?;
+            Ok(format!("TCP {:.1} ms", ms))
         };
         // 复用的会话可能已被对端回收，失败时丢弃缓存重建一次
         let out = match run() {
@@ -108,21 +152,7 @@ pub async fn probe_latency_via_proxy(
                 run()?
             }
         };
-
-        let re = Regex::new(r"(?i)(?:时间|time)[=<\s]*([0-9]+(?:\.[0-9]+)?)\s*ms").ok();
-        if let Some(r) = re {
-            if let Some(caps) = r.captures(&out) {
-                if let Some(m) = caps.get(1) {
-                    if let Ok(val) = m.as_str().parse::<f64>() {
-                        return Ok(format!("ICMP {:.1} ms", val));
-                    }
-                }
-            }
-        }
-        if out.contains("<1ms") || out.contains("< 1ms") {
-            return Ok("ICMP <1 ms".to_string());
-        }
-        Ok("ICMP 超时".to_string())
+        Ok(out)
     })
     .await
     .map_err(|e| format!("测速执行错误: {}", e))?

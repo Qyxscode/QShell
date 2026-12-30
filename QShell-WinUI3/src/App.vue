@@ -1926,10 +1926,16 @@ interface SessionTab {
   connectAttempt?: { index: number; total: number; address: string };
   is_locked?: boolean;
   latency?: number;
+  /** 最近一次延迟探测失败/超时（没有拿到数值）；成功探测后会清除 */
+  latency_failed?: boolean;
   read_only?: boolean;
   /** Agent 正在操作该会话时，前端临时锁定用户输入（由 mcp-session-activity 事件维护） */
   mcp_busy?: boolean;
   mcp_busy_ids?: string[];
+  /** Agent 操作结束后的短暂停留定时器，避免频繁操作时徽标闪烁 */
+  mcp_busy_clear_timer?: number | null;
+  /** 由 MCP open_session 打开：连接失败或异常断开时自动清理标签，不留下死标签 */
+  mcp_managed?: boolean;
   net_if?: string;
   runtimePassword?: string;
   reconnectTimer?: number | null;
@@ -2264,7 +2270,9 @@ function paneLatencyTextById(sid: string) {
   const tab = sessions.value.find(s => s.id === sid);
   if (!tab) return "--";
   if (!tab.alive) return "离线";
-  return tab.latency ? `${tab.latency} ms` : "...";
+  if (tab.latency) return `${tab.latency} ms`;
+  if (tab.latency_failed) return "超时";
+  return "...";
 }
 
 function disconnectSessionById(sid: string) {
@@ -2336,6 +2344,24 @@ const activeSession = computed(() => sessions.value.find(s => s.id === activeSes
 /** 会话是否对用户输入锁定：用户的只读开关，或 Agent 正在操作时的临时只读。 */
 function isTabInputLocked(tab: { read_only?: boolean; mcp_busy?: boolean } | null | undefined): boolean {
   return !!(tab && (tab.read_only || tab.mcp_busy));
+}
+
+/** Agent 操作结束（或写入 TTL 到期）后，徽标再停留一小段时间；期间有新操作就不解除，避免频繁调用时闪烁。 */
+const MCP_BUSY_LINGER_MS = 1800;
+function scheduleMcpBusyRelease(tab: SessionTab) {
+  if (tab.mcp_busy_clear_timer) window.clearTimeout(tab.mcp_busy_clear_timer);
+  tab.mcp_busy_clear_timer = window.setTimeout(() => {
+    tab.mcp_busy_clear_timer = null;
+    if ((tab.mcp_busy_ids || []).length > 0) return;
+    tab.mcp_busy = false;
+  }, MCP_BUSY_LINGER_MS);
+}
+function activateMcpBusy(tab: SessionTab) {
+  if (tab.mcp_busy_clear_timer) {
+    window.clearTimeout(tab.mcp_busy_clear_timer);
+    tab.mcp_busy_clear_timer = null;
+  }
+  tab.mcp_busy = true;
 }
 
 // --- 分屏状态同步给后端 MCP：list_sessions 的 pane 字段与 p1~p4 会话别名依赖它 ---
@@ -2759,12 +2785,17 @@ const latencyStatusClass = computed(() => {
     return 'status-orange';                    // > 250ms: 橙色
   }
 
-  // 2. 处于连接中，或已连上存活但首个 ping 仍在回包中 -> 浅蓝测速中
+  // 2. 已测速但超时/失败：不要一直停在“测速中”，明确显示超时状态
+  if (sess.alive && sess.latency_failed) {
+    return 'status-offline';
+  }
+
+  // 3. 处于连接中，或已连上存活但首个 ping 仍在回包中 -> 浅蓝测速中
   if (sess.is_connecting || sess.alive) {
     return 'status-measuring';
   }
 
-  // 3. 既无测速结果、也未处于连接/存活状态 -> 离线红色
+  // 4. 既无测速结果、也未处于连接/存活状态 -> 离线红色
   return 'status-offline';
 });
 
@@ -2774,6 +2805,7 @@ const latencyDisplayText = computed(() => {
   if (!sess) return '离线';
   const lat = monitorStats.value.latency > 0 ? monitorStats.value.latency : (sess.latency || 0);
   if (lat > 0) return `在线 ${lat} ms`;
+  if (sess.alive && sess.latency_failed) return '测速超时';
   if (sess.is_connecting || sess.alive) return '测速中';
   return '离线';
 });
@@ -3102,6 +3134,8 @@ function focusSessionEvent(event: SessionEvent) {
 }
 const hostAlertList = ref<HostAlertInfo[]>([]);
 const showAlertPopover = ref(false);
+/** 告警面板按钮文案：有到期告警时点击是“按到期日顺延一个月”，否则是忽略流量告警 */
+const alertIgnoreActionLabel = computed(() => (hostAlertList.value.some(a => a.type === "expire") ? "顺延一月" : "忽略"));
 /** 每分钟推进的时钟，用于让"到期倒计时"在软件长时间开着时也能自己变色 */
 const nowTick = ref(Date.now());
 
@@ -3124,21 +3158,24 @@ function computeArrowOffset(btn: HTMLElement | null, popover: HTMLElement | null
   // 三角左右各留 20px，保证完整显示（太靠边会被气泡圆角裁开）
   return Math.round(Math.max(20, Math.min(p.width - 20, distFromRight)));
 }
+function positionAlertPopover(btn: HTMLElement) {
+  // 气泡跟随按钮：按钮中心尽量对齐气泡中线，并限制在窗口内
+  const b = btn.getBoundingClientRect();
+  const centerX = b.left + b.width / 2;
+  const popW = 360;
+  alertPopoverLeft.value = Math.round(Math.max(12, Math.min(window.innerWidth - popW - 12, centerX - popW / 2)));
+  window.setTimeout(() => {
+    const offset = computeArrowOffset(btn, alertPopoverEl.value);
+    if (offset !== null) alertPopoverTargetRight.value = offset;
+  }, 220);
+}
+
 function toggleAlertPopover(e?: MouseEvent) {
   if (showTransferMonitor.value) {
     showTransferMonitor.value = false;
   }
   if (!showAlertPopover.value && e?.currentTarget) {
-    const btn = e.currentTarget as HTMLElement;
-    // 气泡跟随按钮：按钮中心尽量对齐气泡中线，并限制在窗口内
-    const b = btn.getBoundingClientRect();
-    const centerX = b.left + b.width / 2;
-    const popW = 360;
-    alertPopoverLeft.value = Math.round(Math.max(12, Math.min(window.innerWidth - popW - 12, centerX - popW / 2)));
-    window.setTimeout(() => {
-      const offset = computeArrowOffset(btn, alertPopoverEl.value);
-      if (offset !== null) alertPopoverTargetRight.value = offset;
-    }, 220);
+    positionAlertPopover(e.currentTarget as HTMLElement);
   }
   if (!showAlertPopover.value) {
     // 打开面板时，若有新的掉线事件优先显示事件页签
@@ -3149,6 +3186,18 @@ function toggleAlertPopover(e?: MouseEvent) {
     }
   }
   showAlertPopover.value = !showAlertPopover.value;
+}
+
+/** 窗口打开后，若有主机告警（到期/余额不足等）就自动展开右上角铃铛通知面板；无告警保持收起。 */
+function autoOpenAlertPopoverIfNeeded() {
+  if (showAlertPopover.value) return;
+  if (hostAlertList.value.length === 0) return;
+  const btn = document.querySelector(".btn-toggle-alert") as HTMLElement | null;
+  if (!btn || btn.getBoundingClientRect().width <= 0) return;
+  if (showTransferMonitor.value) showTransferMonitor.value = false;
+  alertPopoverTab.value = "hosts";
+  positionAlertPopover(btn);
+  showAlertPopover.value = true;
 }
 
 function toggleTransferMonitor(e?: MouseEvent) {
@@ -3250,16 +3299,26 @@ function handleAppBlankMousedown(e: MouseEvent) {
 }
 
 function clearAllAlerts() {
-  // 「忽略」要持久化：按告警类型分别记指纹，条件变化后自动恢复提醒
+  // 到期告警：点击“忽略/顺延一月”后把对应主机到期日按「原到期日期 + 1 个自然月」顺延，
+  // 不按点击按钮的当天时间计算；保留原到期日的时分秒。流量告警仍按原有忽略指纹处理。
   const ignores = readAlertIgnores();
+  let expireExtended = 0;
   for (const alert of hostAlertList.value) {
     const host = alert.hostItem;
     if (!host) continue;
     const key = hostAlertKey(host);
     if (alert.type === "expire") {
-      if (host.details?.expire_date) {
+      const raw = host.details?.expire_date;
+      if (!raw) continue;
+      const next = addOneMonthToExpire(raw);
+      if (ignores.expire) delete ignores.expire[key];
+      if (next && next !== raw) {
+        host.details!.expire_date = next;
+        expireExtended++;
+      } else {
+        // 日期无法解析时退回忽略，避免持续弹无法处理的告警
         ignores.expire = ignores.expire || {};
-        ignores.expire[key] = host.details.expire_date;
+        ignores.expire[key] = raw;
       }
     } else if (alert.type === "traffic") {
       ignores.traffic = ignores.traffic || {};
@@ -3270,9 +3329,13 @@ function clearAllAlerts() {
     }
   }
   writeAlertIgnores(ignores);
+  // 按更新后的到期日重新计算：顺延后进入安全期的会消失；仍有 ≤3 天内/已过期的（例如原日期很久以前）则继续保留
+  evaluateHostAlerts();
   void persistAlertIgnores();
-  hostAlertList.value = [];
   showAlertPopover.value = false;
+  if (expireExtended > 0) {
+    showAppToast(expireExtended === 1 ? "已按原到期日期顺延一个月" : `已将 ${expireExtended} 台主机按原到期日期顺延一个月`, "info");
+  }
 }
 
 function clearTransferHistory() {
@@ -3335,43 +3398,33 @@ function expireState(h: HostItem): "infinite" | "normal" | "soon" | "expired" {
   return days <= 3 ? "soon" : "normal";
 }
 
+// 注意：以前这里有一个 autoRenewExpiredHosts —— 会在启动/每分钟把已过期的到期日
+// 悄悄往后顺延一个月。结果是用户没在到期前 3 天打开软件，就永远收不到续费提醒，
+// 过期后日期还会被自动改掉。现在已移除自动顺延，改为用户在续费提醒面板手动点「顺延一月」才按原到期日 +1 个月。
+
 /**
- * 顺延一个自然月。目标月放不下这一天时（如 1/30 遇到 2 月），
- * 先落到该月最后一天，再把差额天数补到下个月（1/30 → 3/2），保证一天不少给。
+ * 在原到期日期基础上加一个自然月（保留时分秒），用于点击告警面板的「顺延一月」。
+ * 目标月放不下这一天时（如 1/30 遇到 2 月），先落到该月最后一天，再把差额天数补到下个月（1/30 → 3/2）。
  */
-function addOneMonth(d: Date): Date {
+function addOneCalendarMonth(d: Date): Date {
   const y = d.getFullYear();
   const m = d.getMonth();
   const day = d.getDate();
-  const hh = d.getHours();
-  const mi = d.getMinutes();
-  const ss = d.getSeconds();
   const ty = m === 11 ? y + 1 : y;
   const tm = (m + 1) % 12;
   const lastDay = new Date(ty, tm + 1, 0).getDate();
   if (day <= lastDay) {
-    return new Date(ty, tm, day, hh, mi, ss);
+    return new Date(ty, tm, day, d.getHours(), d.getMinutes(), d.getSeconds());
   }
-  return new Date(ty, tm, lastDay + (day - lastDay), hh, mi, ss);
+  return new Date(ty, tm, lastDay + (day - lastDay), d.getHours(), d.getMinutes(), d.getSeconds());
 }
 
-/**
- * 已过期的到期日逐月顺延到未来；保留原本的时分秒。
- * 到期当日不顺延，保证当天仍显示为过期（红）。
- */
-function renewExpireDate(raw: string): string | null {
+/** 按原到期日期顺延一个自然月，返回与配置相同格式的日期字符串（保留原来的 - 或 / 分隔符及时间）。 */
+function addOneMonthToExpire(raw: string): string | null {
   const exp = new Date(raw.replace(/-/g, "/"));
   if (isNaN(exp.getTime())) return null;
-  const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  if (exp.getTime() >= todayStart.getTime()) return null;
-
-  let target = exp;
-  for (let i = 0; i < 600; i++) {
-    target = addOneMonth(target);
-    if (target.getTime() >= now.getTime()) break;
-  }
-
+  const target = addOneCalendarMonth(exp);
+  if (isNaN(target.getTime())) return null;
   const pad = (n: number) => String(n).padStart(2, "0");
   const sep = raw.includes("/") ? "/" : "-";
   const datePart = `${target.getFullYear()}${sep}${pad(target.getMonth() + 1)}${sep}${pad(target.getDate())}`;
@@ -3379,28 +3432,6 @@ function renewExpireDate(raw: string): string | null {
   return hasTime
     ? `${datePart} ${pad(target.getHours())}:${pad(target.getMinutes())}:${pad(target.getSeconds())}`
     : datePart;
-}
-
-/** 把过期主机顺延到未来并落盘；用户不主动删除即视为继续使用 */
-async function autoRenewExpiredHosts() {
-  let changed = false;
-  for (const h of configData.value.managed_hosts) {
-    if (!h.details) continue;
-    const raw = h.details.expire_date;
-    if (!raw || raw === "无限") continue;
-    const next = renewExpireDate(raw);
-    if (next && next !== raw) {
-      h.details.expire_date = next;
-      changed = true;
-    }
-  }
-  if (!changed) return;
-  evaluateHostAlerts();
-  try {
-    await invoke("save_hosts_config", { config: configData.value });
-  } catch (e) {
-    console.warn("[expire] 自动顺延结果保存失败:", e);
-  }
 }
 
 function evaluateHostAlerts() {
@@ -7887,7 +7918,7 @@ function applyTerminalSettings(closeModal: boolean | MouseEvent = true, persist 
 }
 
 // --- 会话连接与多会话 ---
-async function openSession(h: HostItem, restore?: { buffer?: string; sftpPath?: string; readOnly?: boolean }) {
+async function openSession(h: HostItem, restore?: { buffer?: string; sftpPath?: string; readOnly?: boolean; mcpManaged?: boolean }) {
   if (currentView.value !== "workspace") {
     currentView.value = "workspace";
     await nextTick();
@@ -7900,6 +7931,7 @@ async function openSession(h: HostItem, restore?: { buffer?: string; sftpPath?: 
     host: h,
     alive: false,
     is_connecting: true,
+    mcp_managed: !!restore?.mcpManaged,
   });
   sessions.value.push(newTab);
   if (pendingPaneTarget.value) {
@@ -8212,6 +8244,13 @@ async function openSession(h: HostItem, restore?: { buffer?: string; sftpPath?: 
         pushSessionEvent(sid, newTab.name, "manual");
       } else {
         pushSessionEvent(sid, newTab.name, "disconnected");
+      }
+      if (newTab.mcp_managed) {
+        // Agent 打开的会话异常断开：不保留死标签（Agent 会重新 open_session，不会来重连旧标签）
+        cancelAutoReconnect(newTab);
+        showAppToast("Agent 会话已断开，标签已自动关闭");
+        closeSession(newTab, true);
+        return;
       }
       scheduleAutoReconnect(newTab);
     });
@@ -8574,11 +8613,15 @@ async function reconnectSession(tab: SessionTab) {
 }
 
 let latencyInterval: number | null = null;
+/** 每个会话同时只允许一个延迟探测在途，避免慢探测每 3 秒重复堆积 */
+const latencyInFlight = new Set<string>();
 
 // 独立即时测速函数：连上或切到终端时毫秒级触发，不被任何耗时的系统指标采集阻塞
 async function probeSessionLatency(sid: string) {
   const currentTab = sessions.value.find(s => s.id === sid);
   if (!currentTab?.alive || !currentTab?.host?.host) return;
+  if (latencyInFlight.has(sid)) return;
+  latencyInFlight.add(sid);
   // 多地址主机必须探测实际使用的那一条，否则备用地址建连后测得的是主地址。
   const targetHost = (currentTab.usedAddress || currentTab.host.host).trim();
   const host = currentTab.host;
@@ -8589,6 +8632,7 @@ async function probeSessionLatency(sid: string) {
       hasProxy
         ? {
             host: targetHost,
+            port: host.port || 22,
             proxy: {
               host: host.proxy_host!.trim(),
               port: host.proxy_port || 22,
@@ -8612,15 +8656,24 @@ async function probeSessionLatency(sid: string) {
     } else if (latRes.includes("<1")) {
       probedVal = 1;
     }
+    const liveTab = sessions.value.find(s => s.id === sid);
+    if (!liveTab?.alive) return;
     if (probedVal > 0) {
-      const liveTab = sessions.value.find(s => s.id === sid);
-      if (!liveTab?.alive) return;
-      currentTab.latency = probedVal; // 会话级持久化缓存，切换标签秒出
+      liveTab.latency = probedVal; // 会话级持久化缓存，切换标签秒出
+      liveTab.latency_failed = false;
       if (activeSessionId.value === sid) {
         monitorStats.value.latency = probedVal;
       }
+    } else {
+      // 探测没有拿到数值（超时/失败）：标记状态，UI 显示“超时”而不是永远“测速中”
+      liveTab.latency_failed = true;
     }
-  } catch (_) {}
+  } catch (_) {
+    const liveTab = sessions.value.find(s => s.id === sid);
+    if (liveTab?.alive) liveTab.latency_failed = true;
+  } finally {
+    latencyInFlight.delete(sid);
+  }
 }
 
 function stopMonitoring() {
@@ -8813,6 +8866,11 @@ function closeSession(tab: SessionTab, force = false) {
   tab.closingByUser = true;
   tab.intentionalExit = true;
   cancelAutoReconnect(tab);
+  if (tab.mcp_busy_clear_timer) {
+    window.clearTimeout(tab.mcp_busy_clear_timer);
+    tab.mcp_busy_clear_timer = null;
+  }
+  latencyInFlight.delete(tab.id);
   if (tab.resizeObserver) tab.resizeObserver.disconnect();
   if (tab.unlisten) tab.unlisten();
   if (tab.unlistenClosed) tab.unlistenClosed();
@@ -11255,15 +11313,20 @@ onMounted(async () => {
           }
           const beforeIds = new Set(sessions.value.map((s) => s.id));
           pendingPaneTarget.value = targetPane;
-          await openSession(req.host);
+          await openSession(req.host, { mcpManaged: true });
           if (pendingPaneTarget.value === targetPane) pendingPaneTarget.value = "";
           const created = sessions.value.find((s) => !beforeIds.has(s.id));
-          const error = created && created.alive ? null : "连接失败（详情见 QShell 终端输出）";
+          const alive = !!created && created.alive;
           await invoke("mcp_report_open_result", {
             requestId,
-            sessionId: created?.id || "",
-            error,
+            sessionId: alive ? created!.id : (created?.id || ""),
+            error: alive ? null : "连接失败（详情见 QShell 终端输出）",
           }).catch(() => {});
+          if (!alive && created) {
+            // 连接失败不留下死标签；Agent 之后可重新 open_session
+            showAppToast("Agent 创建会话失败，已清理残留标签", "error");
+            closeSession(created, true);
+          }
         } catch (e: any) {
           pendingPaneTarget.value = "";
           await invoke("mcp_report_open_result", {
@@ -11288,29 +11351,33 @@ onMounted(async () => {
         const tab = sessions.value.find((s) => s.id === p.session_id);
         if (!tab) return;
         const ids = new Set(tab.mcp_busy_ids || []);
-        if (p.active) ids.add(p.op_id);
-        else ids.delete(p.op_id);
-        tab.mcp_busy_ids = Array.from(ids);
-        tab.mcp_busy = ids.size > 0;
-        if (p.active && p.ttl_ms && p.ttl_ms > 0) {
-          window.setTimeout(() => {
-            const live = sessions.value.find((s) => s.id === p.session_id);
-            if (!live) return;
-            const next = new Set(live.mcp_busy_ids || []);
-            next.delete(p.op_id);
-            live.mcp_busy_ids = Array.from(next);
-            live.mcp_busy = next.size > 0;
-          }, p.ttl_ms);
+        if (p.active) {
+          ids.add(p.op_id);
+          tab.mcp_busy_ids = Array.from(ids);
+          activateMcpBusy(tab);
+          if (p.ttl_ms && p.ttl_ms > 0) {
+            window.setTimeout(() => {
+              const live = sessions.value.find((s) => s.id === p.session_id);
+              if (!live) return;
+              const next = new Set(live.mcp_busy_ids || []);
+              next.delete(p.op_id);
+              live.mcp_busy_ids = Array.from(next);
+              if (next.size === 0) scheduleMcpBusyRelease(live);
+            }, p.ttl_ms);
+          }
+        } else {
+          ids.delete(p.op_id);
+          tab.mcp_busy_ids = Array.from(ids);
+          // 操作结束不立刻隐藏：留一段宽限期，频繁操作时保持连续显示不闪烁
+          if (ids.size === 0) scheduleMcpBusyRelease(tab);
         }
       },
     );
   }
 
   await loadConfig();
-  void autoRenewExpiredHosts();
   expireTickTimer = window.setInterval(() => {
     nowTick.value = Date.now();
-    void autoRenewExpiredHosts();
     // 告警文案里带的是「还剩 N 天」这种即时结论，只算一次会一直停在当时的数字。
     // 每分钟重算一次：跨天自动递减、进入 3 天内自动新增、过期后转为「已过期 N 天」。
     // 用户手动忽略过的记录存的是日期指纹，重算不会让它重新冒出来。
@@ -11354,6 +11421,10 @@ onMounted(async () => {
     try {
       await appWindow.show();
       await appWindow.setFocus();
+      // 窗口可见后：有主机告警就自动展开右上角铃铛通知面板（不再弹横幅 toast）
+      window.setTimeout(() => {
+        autoOpenAlertPopoverIfNeeded();
+      }, 500);
       // 窗口可见后恢复上次会话（延迟一点，确保终端挂载点已就绪）
       window.setTimeout(() => {
         void restoreSessionSnapshot();
@@ -12756,9 +12827,9 @@ onUnmounted(() => {
             <!-- 快速命令面板：底部手柄 + 向上展开的命令搜索 -->
           <div class="terminal-stage">
         <div
-          v-if="activeSession?.read_only || activeSession?.mcp_busy"
-          :class="['terminal-readonly-badge', { 'terminal-agent-busy-badge': activeSession?.mcp_busy }]"
-        >{{ activeSession?.mcp_busy ? 'Agent 操作中 · 输入临时锁定' : '只读模式' }}</div>
+          v-if="paneLayout === 1 && activeSession && (activeSession.read_only || activeSession.mcp_busy)"
+          :class="['terminal-readonly-badge', { 'terminal-agent-busy-badge': activeSession.mcp_busy }]"
+        >{{ activeSession.mcp_busy ? 'Agent 操作中 · 输入临时锁定' : '只读模式' }}</div>
             <div v-if="terminalSearch.show" class="terminal-search-bar">
               <input
                 id="terminal-search-input"
@@ -12834,6 +12905,10 @@ onUnmounted(() => {
                 class="pane-status-overlay"
                 :style="paneBoxStyle(tab.id)"
               >
+                <span
+                  v-if="tab.read_only || tab.mcp_busy"
+                  :class="['pane-agent-badge', { 'is-agent': tab.mcp_busy }]"
+                >{{ tab.mcp_busy ? 'Agent 操作中 · 输入临时锁定' : '只读模式' }}</span>
                 <span class="pane-latency">{{ paneLatencyTextById(tab.id) }}</span>
                 <button class="pane-disconnect" @click.stop="disconnectSessionById(tab.id)">断开</button>
               </div>
@@ -13497,9 +13572,10 @@ onUnmounted(() => {
                   <button
                     class="btn-popover-ignore"
                     :disabled="alertPopoverTab !== 'hosts' || hostAlertList.length === 0"
+                    title="到期告警：将主机到期日按原到期日期顺延 1 个自然月（不按点击时间计算）；流量告警：忽略本次"
                     @click="clearAllAlerts"
                   >
-                    忽略
+                    {{ alertIgnoreActionLabel }}
                   </button>
                   <span class="popover-close" @click="showAlertPopover = false">✕</span>
                 </div>

@@ -42,6 +42,7 @@ const AGENT_INSTRUCTIONS: &str = "QShell MCP 用法要点：\
 10) write 和 read_output 支持所有会话（SSH/telnet/serial/local）；exec 对 non-SSH 会报错，请改用 write + read_output。\
 11) 控制类操作尽量用单行、非交互命令；如果用户正在终端里使用 vim/top 或正在输入密码提示，结果可能不可靠，应提醒用户。\
 12) 主机信息改动（update_host/delete_host）后 QShell 界面主机列表会自动刷新；一个地址可能有多条不同 uid 的记录，操作前确认 uid 对应哪一条。\
+13) 由 open_session 打开的会话如果连接失败或异常断开，QShell 会自动清理该标签，不会留下死标签；需要重试时重新 list_sessions 后 open_session 即可。用户自己手动打开的会话断开后仍保留，可手动回车重连。\
 完整说明见 QShell 项目的 MCP-使用说明.md（可选）。";
 
 static SERVER_STARTED: AtomicBool = AtomicBool::new(false);
